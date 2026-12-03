@@ -2,9 +2,10 @@
 Type=Application
 Name=PC Panel
 GenericName=System Monitor
-Comment=Local web dashboard to monitor and control this PC
+Comment=Native 2D hardware monitor for Linux (pure C Wayland, zero browser)
 Exec=@TRAY@
 Icon=pc-panel
 Terminal=false
+StartupWMClass=pc-panel
 Categories=System;Monitor;
 Keywords=monitor;ram;vram;gpu;cpu;fans;temperature;dashboard;

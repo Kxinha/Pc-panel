@@ -1,25 +1,27 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.8.0
+Version:        0.9.0
 Release:        1
-Summary:        Local web dashboard to monitor and control a Linux PC, with a tray icon
+Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
 URL:            https://github.com/Kxinha/Pc-panel
 Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  gcc
+BuildRequires:  pkgconf-pkg-config
 BuildRequires:  systemd-devel
-BuildRequires:  systemd-rpm-macros
-Requires:       python3 >= 3.12
-Requires:       systemd
-Recommends:     (zenity or kdialog)
+BuildRequires:  wayland-devel
+BuildRequires:  freetype-devel
+BuildRequires:  libxkbcommon-devel
+Requires:       systemd-libs
+Requires:       wayland
+Requires:       freetype
+Requires:       libxkbcommon
 
 %description
-PC Panel shows RAM, VRAM, graphics card, processor, network, programs,
-temperatures, disks and system health on a local web page, and can control
-fans on supported hardware. The service sleeps when the page is closed.
-A small tray icon starts and stops it, changes its port and turns
-start with system on or off.
+PC Panel is a 100% pure C standalone 2D Wayland hardware monitor (wl_shm
+pixel engine, zero browser, zero Python, zero Cairo/Pango, zero GPU context).
+When closed, only the ~0.5 MiB tray icon remains at 0.00% CPU.
 
 %prep
 %autosetup
@@ -30,31 +32,20 @@ make CFLAGS="%{optflags}" LDFLAGS="%{build_ldflags}"
 %install
 make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 
-%post
-%systemd_post pc-panel-fans.path pc-panel-fans.service
-%systemd_user_post pc-panel.service
-
-%preun
-%systemd_preun pc-panel-fans.path pc-panel-fans.service
-%systemd_user_preun pc-panel.service
-
-%postun
-%systemd_postun pc-panel-fans.path pc-panel-fans.service
-
 %files
 %license LICENSE
 %doc README.md
-%{_bindir}/pc-panel
 %{_bindir}/pc-panel-tray
+%{_bindir}/pc-panel-monitor
 %{_datadir}/applications/pc-panel.desktop
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
-%{_datadir}/pc-panel/
-%{_prefix}/lib/pc-panel/
-%{_userunitdir}/pc-panel.service
-%{_unitdir}/pc-panel-fans.path
-%{_unitdir}/pc-panel-fans.service
 
 %changelog
+* Thu Dec 03 2026 PC Panel contributors - 0.9.0-1
+- Native C Wayland monitor window (wl_shm, own 2D renderer, no browser, no Python) replaces the web dashboard
+- Readings every 5 s (2 s while a game runs), only changed parts are redrawn: about 0.04 % of one core
+- Tray icon opens and closes the monitor; fan control, history, alerts and self update are not in this version
+
 * Thu Dec 03 2026 PC Panel contributors - 0.8.0-1
 - Complete 1080p UI overhaul: Command Deck, Wide Focus & Instrument HUD layouts, 8 themes, DPR canvas charts, seamless upgrade
 

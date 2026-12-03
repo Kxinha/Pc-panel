@@ -1,3 +1,49 @@
+## 0.9.0: native window, 0.04 % of one core
+
+PC Panel is now a **native Wayland window written in C** instead of a web page served by Python.
+It draws with its own 2D renderer into shared memory: no browser, no Python, no GPU context.
+The tray icon opens and closes it; with the window closed only the tray icon is left, at 0 % CPU.
+
+- **One screen with everything**: processor (dial, clock, power, every core, chart), graphics card
+  (NVIDIA: load, temperature, clock, power against the limit, fan, VRAM, PCIe, chart), power,
+  network (internet and router ping, loss, jitter, traffic, charts), memory and VRAM, thermals and
+  fans, storage, top processes by RAM, CPU and VRAM, and system.
+- **3 layouts and 10 themes**: `1` `2` `3` switch Monolith, Focus and Zen, `T` changes the theme,
+  `W` light or dark, `M` moves the window to the next screen, `F` full screen. Choices are saved.
+- **Light**: measured over 9 minutes on the development machine with the window open, 0.04 % of
+  one core (the first native build took 0.30 to 0.60 %), 1.8 wakeups a second, about 52 MiB of
+  memory, 27 MiB of it the NVIDIA library (Eco mode in the tray menu leaves it out).
+  - Readings every 5 s, every 2 s while a game runs.
+  - Only the parts of the window that changed are redrawn and sent to the compositor. A new number
+    repaints just that number; when nothing changed, nothing is sent. Checked pixel for pixel
+    against a full redraw.
+  - The process list, VRAM per program and graphics card fan and power limit are read once a minute
+    (10 s while gaming). Motherboard temperature and fans are read every 5 minutes (every minute
+    while gaming), because each read of the Nuvoton fan chip costs about 5 ms of processor time.
+  - Sensor files are opened once. A window the compositor reports as hidden draws nothing.
+- **Upgrade**: the quick installer stops and removes the 0.8.0 Python service and its page.
+
+**Not in this version yet**: fan control, alert thresholds and desktop notifications, the 24 h
+history, black box, game sessions, MangoHud FPS, SSD wear from SMART, energy cost per day and the
+self update button. Stay on 0.8.0 if you need them. To update later, run the quick install command
+again.
+
+## Files
+
+| File | For |
+|---|---|
+| `pc-panel-*-x86_64.pkg.tar.zst` | Arch Linux: `sudo pacman -U ./pc-panel-*.pkg.tar.zst` |
+| `pc-panel-*.x86_64.rpm` | Fedora: `sudo dnf install ./pc-panel-*.rpm` |
+| `pc-panel-*-x86_64.AppImage` | Any distribution with Wayland |
+| `pc-panel-*-x86_64.tar.gz` | Used by the curl installer |
+| `pc-panel-*.tar.gz` | Source |
+
+Quick install or update for one user, no root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
+```
+
 ## 0.8.0: Complete 1080p telemetry overhaul
 
 - **Purpose-built 1080p Command Bar & Layouts.** Replaced the legacy layout with a single 46 px command bar (views `1`–`4`, instant layout format switch, live theme & accent picker, direct buttons for Network, Power, Fans, Sensors, History and Settings, plus Fullscreen toggle `F`).

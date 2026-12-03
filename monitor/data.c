@@ -1,0 +1,1592 @@
+#define _GNU_SOURCE
+#include "data.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <limits.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <netinet/ip_icmp.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---------------- Small Utilities ---------------- */
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static bool read_file_str(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+        buf[--n] = '\0';
+    return true;
+}
+
+static bool read_file_ll(const char *path, long long *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return false;
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf) return false;
+    *out = v;
+    return true;
+}
+
+/* Hot files stay open: a re-read is one pread() instead of open+read+close.
+   sysfs and /proc regenerate the text on every read from offset 0. */
+typedef struct { uint64_t key; int fd; } HotFd;
+static HotFd g_hot[128];
+static int g_nhot;
+
+static uint64_t path_key(const char *p) {
+    uint64_t h = 1469598103934665603ULL;
+    for (; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+    return h ? h : 1;
+}
+
+static int hot_fd(const char *path) {
+    uint64_t k = path_key(path);
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].key == k) return g_hot[i].fd;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (g_nhot < (int)(sizeof(g_hot) / sizeof(g_hot[0]))) {
+        g_hot[g_nhot].key = k;
+        g_hot[g_nhot].fd = fd;
+        g_nhot++;
+    }
+    return fd;
+}
+
+static void hot_close_all(void) {
+    for (int i = 0; i < g_nhot; i++) close(g_hot[i].fd);
+    g_nhot = 0;
+}
+
+/* Raw read of a hot file into buf (NUL terminated), returns length or -1 */
+static ssize_t read_hot(const char *path, char *buf, size_t sz) {
+    int fd = hot_fd(path);
+    if (fd < 0) return -1;
+    ssize_t n = pread(fd, buf, sz - 1, 0);
+    if (n < 0) {
+        /* stale handle (device gone): drop it and try once with a fresh one */
+        uint64_t k = path_key(path);
+        for (int i = 0; i < g_nhot; i++) if (g_hot[i].key == k) { close(g_hot[i].fd); g_hot[i] = g_hot[--g_nhot]; break; }
+        return -1;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+static bool read_hot_str(const char *path, char *buf, size_t sz) {
+    ssize_t n = read_hot(path, buf, sz);
+    if (n <= 0) return false;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+    return true;
+}
+
+static bool read_hot_ll(const char *path, long long *out) {
+    char buf[64];
+    if (!read_hot_str(path, buf, sizeof(buf))) return false;
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf) return false;
+    *out = v;
+    return true;
+}
+
+static bool due(double *last, double now, double period) {
+    if (*last > 0 && now - *last < period) return false;
+    *last = now;
+    return true;
+}
+
+void data_update_self_rss(Telemetry *tm) {
+    FILE *f = fopen("/proc/self/smaps_rollup", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Pss:", 4) == 0) {
+            double kb = 0;
+            if (sscanf(line + 4, "%lf", &kb) == 1) tm->self_mib = kb / 1024.0;
+            break;
+        }
+    }
+    fclose(f);
+}
+
+/* Friendly display names for common desktop processes */
+static const char *friendly_proc_name(const char *comm) {
+    static const struct { const char *raw; const char *nice; } map[] = {
+        {"chrome", "Chrome"}, {"chromium", "Chromium"}, {"firefox", "Firefox"},
+        {"vesktop", "Vesktop"}, {"discord", "Discord"}, {"Telegram", "Telegram"},
+        {"kwin_wayland", "KWin"}, {"plasmashell", "Plasma"}, {"Xwayland", "Xwayland"},
+        {"steam", "Steam"}, {"steamwebhelper", "Steam"}, {"obs", "OBS"},
+        {"cs2", "CS2"}, {"pc-panel-monito", "PC Panel"}, {"pc-panel-tray", "PC Panel Tray"},
+        {"claude", "Claude Code"}, {"Code", "VS Code"}, {"code", "VS Code"}
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
+        if (strcmp(comm, map[i].raw) == 0) return map[i].nice;
+    }
+    return comm;
+}
+
+/* ---------------- Dynamic NVML ABI (dlopen, zero build-time CUDA dep) ---------------- */
+
+typedef void *nvmlDevice_t;
+typedef struct { unsigned int gpu; unsigned int memory; } nvmlUtilization_t;
+typedef struct { unsigned long long total; unsigned long long free; unsigned long long used; } nvmlMemory_t;
+typedef struct { unsigned int version; unsigned int fan; unsigned int speed; } nvmlFanSpeedInfo_t;
+typedef struct { unsigned int pid; unsigned long long usedGpuMemory; unsigned int gpuInstanceId; unsigned int computeInstanceId; } nvmlProcV3_t;
+typedef struct { unsigned int pid; unsigned long long usedGpuMemory; } nvmlProcV1_t;
+
+typedef struct {
+    void *dl;
+    nvmlDevice_t dev;
+    bool ok;
+    int (*shutdown)(void);
+    int (*driver_ver)(char *, unsigned int);
+    int (*name)(nvmlDevice_t, char *, unsigned int);
+    int (*util)(nvmlDevice_t, nvmlUtilization_t *);
+    int (*temp)(nvmlDevice_t, unsigned int, unsigned int *);
+    int (*mem)(nvmlDevice_t, nvmlMemory_t *);
+    int (*pwr)(nvmlDevice_t, unsigned int *);
+    int (*pwr_lim)(nvmlDevice_t, unsigned int *);
+    int (*fan_pct)(nvmlDevice_t, unsigned int *);
+    int (*fan_rpm)(nvmlDevice_t, nvmlFanSpeedInfo_t *);
+    int (*clock)(nvmlDevice_t, unsigned int, unsigned int *);
+    int (*enc)(nvmlDevice_t, unsigned int *, unsigned int *);
+    int (*pcie_gen)(nvmlDevice_t, unsigned int *);
+    int (*pcie_w)(nvmlDevice_t, unsigned int *);
+    int (*throttle)(nvmlDevice_t, unsigned long long *);
+    int (*procs_v3)(nvmlDevice_t, unsigned int *, nvmlProcV3_t *);
+    int (*procs_v1)(nvmlDevice_t, unsigned int *, nvmlProcV1_t *);
+} NvmlCtx;
+
+static NvmlCtx g_nv;
+
+static void nvml_open(Telemetry *tm) {
+    memset(&g_nv, 0, sizeof(g_nv));
+    g_nv.dl = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+    if (!g_nv.dl) return;
+    int (*init)(void) = dlsym(g_nv.dl, "nvmlInit_v2");
+    int (*geth)(unsigned int, nvmlDevice_t *) = dlsym(g_nv.dl, "nvmlDeviceGetHandleByIndex_v2");
+    if (!init || !geth || init() != 0 || geth(0, &g_nv.dev) != 0) {
+        dlclose(g_nv.dl);
+        g_nv.dl = NULL;
+        return;
+    }
+    g_nv.shutdown   = dlsym(g_nv.dl, "nvmlShutdown");
+    g_nv.driver_ver = dlsym(g_nv.dl, "nvmlSystemGetDriverVersion");
+    g_nv.name       = dlsym(g_nv.dl, "nvmlDeviceGetName");
+    g_nv.util       = dlsym(g_nv.dl, "nvmlDeviceGetUtilizationRates");
+    g_nv.temp       = dlsym(g_nv.dl, "nvmlDeviceGetTemperature");
+    g_nv.mem        = dlsym(g_nv.dl, "nvmlDeviceGetMemoryInfo");
+    g_nv.pwr        = dlsym(g_nv.dl, "nvmlDeviceGetPowerUsage");
+    g_nv.pwr_lim    = dlsym(g_nv.dl, "nvmlDeviceGetPowerManagementLimit");
+    g_nv.fan_pct    = dlsym(g_nv.dl, "nvmlDeviceGetFanSpeed");
+    g_nv.fan_rpm    = dlsym(g_nv.dl, "nvmlDeviceGetFanSpeedRPM");
+    g_nv.clock      = dlsym(g_nv.dl, "nvmlDeviceGetClockInfo");
+    g_nv.enc        = dlsym(g_nv.dl, "nvmlDeviceGetEncoderUtilization");
+    g_nv.pcie_gen   = dlsym(g_nv.dl, "nvmlDeviceGetCurrPcieLinkGeneration");
+    g_nv.pcie_w     = dlsym(g_nv.dl, "nvmlDeviceGetCurrPcieLinkWidth");
+    g_nv.throttle   = dlsym(g_nv.dl, "nvmlDeviceGetCurrentClocksThrottleReasons");
+    g_nv.procs_v3   = dlsym(g_nv.dl, "nvmlDeviceGetGraphicsRunningProcesses_v3");
+    g_nv.procs_v1   = dlsym(g_nv.dl, "nvmlDeviceGetGraphicsRunningProcesses");
+    g_nv.ok = true;
+
+    if (g_nv.driver_ver) g_nv.driver_ver(tm->driver, sizeof(tm->driver));
+    if (g_nv.name) {
+        char raw[96] = "";
+        if (g_nv.name(g_nv.dev, raw, sizeof(raw)) == 0) {
+            const char *s = raw;
+            if (strncmp(s, "NVIDIA GeForce ", 15) == 0) s += 15;
+            else if (strncmp(s, "NVIDIA ", 7) == 0) s += 7;
+            snprintf(tm->gpu_name, sizeof(tm->gpu_name), "%.63s", s);
+        }
+    }
+}
+
+/* ---------------- Persistent Collector State (0 heap churn per sample!) ---------------- */
+
+typedef struct {
+    char label[48];
+    char path[256];
+    double lim;
+    double max_seen;
+    bool is_cpu;
+    bool is_nvme;
+    int slow;           /* 1 = DDR5 SPD over I2C (once a minute), 2 = Super I/O chip, read with the fans */
+    bool has_last;
+    double last_c;
+    char dev_hint[32];
+} TempSrc;
+
+typedef struct {
+    char label[48];
+    char rpm_path[256];
+    char pwm_path[256];
+    int rpm, pct;
+} FanSrc;
+
+typedef struct {
+    char name[48];
+    char mount[128];
+    char bdev[32];      /* e.g., nvme0n1, sda */
+    char temp_path[256];
+    unsigned long long prev_rsec, prev_wsec, prev_ioticks;
+    bool has_prev;
+    double total_b, free_b;
+    bool has_space;
+} DiskSrc;
+
+typedef struct {
+    pid_t pid;
+    unsigned long long ticks;
+    uint32_t gen;
+} PidCpu;
+
+static struct {
+    bool inited;
+    int ncpus;
+    long clk_tck;
+    long page_kb;
+    double last_mono;
+
+    /* CPU stat deltas */
+    unsigned long long prev_tot[MAX_CORES + 1];
+    unsigned long long prev_idle[MAX_CORES + 1];
+    bool has_cpu_prev;
+
+    /* CPU power */
+    char cpu_pwr_path[256];
+    bool cpu_pwr_is_rapl;
+    unsigned long long prev_rapl_uj;
+    bool has_rapl_prev;
+
+    /* AMD fallback GPU */
+    char amd_busy_path[256];
+    char amd_temp_path[256];
+    char amd_pwr_path[256];
+    char amd_vram_used[256];
+    char amd_vram_tot[256];
+
+    /* Discovered sensors & disks */
+    TempSrc temps[MAX_TEMPS];
+    int ntemps;
+    FanSrc fans[MAX_FANS];
+    int nfans;
+    DiskSrc disks[MAX_DISKS];
+    int ndisks;
+
+    /* Network */
+    char net_iface[32];
+    uint32_t gw_ip;
+    int icmp_fd;
+    uint16_t ping_seq;
+    unsigned long long prev_rx, prev_tx;
+    bool has_net_prev;
+    double ping_hist[30];
+    int ping_n, ping_idx;
+
+    /* Power session stats */
+    double pot_ema;
+    double pot_peak;
+    double pot_wh;
+    double gpu_max_c;
+
+    /* Process CPU delta table */
+    PidCpu pid_tbl[1024];
+    uint32_t proc_gen;
+
+    /* Active game tracking */
+    char game_name[64];
+    double game_start_mono;
+
+    /* Slow readings and when they last ran */
+    bool fast;                    /* a game runs: slow readings come sooner */
+    double t_gpu_slow, t_fans, t_procs, t_space, t_slow_temp;
+    char net_rx_path[96], net_tx_path[96];
+} g_st;
+
+/* ---------------- Hardware Discovery (Runs Once at Startup) ---------------- */
+
+static void discover_cpu_info(Telemetry *tm) {
+    g_st.ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (g_st.ncpus < 1) g_st.ncpus = 1;
+    if (g_st.ncpus > MAX_CORES) g_st.ncpus = MAX_CORES;
+    g_st.clk_tck = sysconf(_SC_CLK_TCK);
+    if (g_st.clk_tck <= 0) g_st.clk_tck = 100;
+    g_st.page_kb = sysconf(_SC_PAGESIZE) / 1024;
+    if (g_st.page_kb <= 0) g_st.page_kb = 4;
+
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "model name", 10) == 0) {
+                char *c = strchr(line, ':');
+                if (c) {
+                    c++;
+                    while (*c == ' ' || *c == '\t') c++;
+                    char *nl = strchr(c, '\n'); if (nl) *nl = 0;
+                    if (strncmp(c, "AMD ", 4) == 0) c += 4;
+                    else if (strncmp(c, "Intel(R) Core(TM) ", 18) == 0) c += 18;
+                    char *cut = strstr(c, " 8-Core"); if (cut) *cut = 0;
+                    cut = strstr(c, " 6-Core"); if (cut) *cut = 0;
+                    cut = strstr(c, " 12-Core"); if (cut) *cut = 0;
+                    cut = strstr(c, " 16-Core"); if (cut) *cut = 0;
+                    cut = strstr(c, " Processor"); if (cut) *cut = 0;
+                    snprintf(tm->cpu_name, sizeof(tm->cpu_name), "%.63s", c);
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (!tm->cpu_name[0]) snprintf(tm->cpu_name, sizeof(tm->cpu_name), "CPU (%dT)", g_st.ncpus);
+
+    /* 1. AMD Ryzen 7000/9000 APU/iGPU socket PPT power (readable without root!) */
+    for (int card = 0; card < 8 && !g_st.cpu_pwr_path[0]; card++) {
+        char p[256], v[32];
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/vendor", card);
+        if (!read_file_str(p, v, sizeof(v)) || strcmp(v, "0x1002") != 0) continue;
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/gpu_metrics", card);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char hdr[4] = {0};
+        ssize_t n = read(fd, hdr, 4);
+        close(fd);
+        if (n < 4 || hdr[2] < 2) continue; /* rev >= 2 = Ryzen APU/iGPU whole-socket PPT */
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/hwmon", card);
+        DIR *d = opendir(p);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
+            char cand[320];
+            snprintf(cand, sizeof(cand), "%.200s/%.60s/power1_average", p, de->d_name);
+            if (access(cand, R_OK) == 0) { snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "%.255s", cand); break; }
+            snprintf(cand, sizeof(cand), "%.200s/%.60s/power1_input", p, de->d_name);
+            if (access(cand, R_OK) == 0) { snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "%.255s", cand); break; }
+        }
+        closedir(d);
+    }
+    /* 2. Fallback: Intel/AMD RAPL energy_uj if readable */
+    if (!g_st.cpu_pwr_path[0] && access("/sys/class/powercap/intel-rapl:0/energy_uj", R_OK) == 0) {
+        snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "/sys/class/powercap/intel-rapl:0/energy_uj");
+        g_st.cpu_pwr_is_rapl = true;
+    }
+}
+
+static void add_temp_src(const char *label, const char *path, double lim, bool is_cpu, bool is_nvme, const char *hint) {
+    if (g_st.ntemps >= MAX_TEMPS - 1) return; /* leave 1 slot for GPU */
+    long long v = 0;
+    if (!read_file_ll(path, &v) || v < 5000 || v > 150000) return;
+    TempSrc *t = &g_st.temps[g_st.ntemps++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->label, sizeof(t->label), "%.47s", label);
+    snprintf(t->path, sizeof(t->path), "%.255s", path);
+    t->lim = lim;
+    t->is_cpu = is_cpu;
+    t->is_nvme = is_nvme;
+    if (hint) snprintf(t->dev_hint, sizeof(t->dev_hint), "%.31s", hint);
+}
+
+static void discover_hwmon(void) {
+    DIR *d = opendir("/sys/class/hwmon");
+    if (!d) return;
+    char cpu_path[256] = "", board_path[256] = "", ddr_path[256] = "";
+    struct { char path[256]; char label[48]; char bdev[32]; } nvmes[6];
+    int nnvme = 0;
+
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
+        char dir[192], name[64] = "";
+        snprintf(dir, sizeof(dir), "/sys/class/hwmon/%.32s", de->d_name);
+        char np[256];
+        snprintf(np, sizeof(np), "%s/name", dir);
+        if (!read_file_str(np, name, sizeof(name))) continue;
+
+        /* CPU temp */
+        if (!cpu_path[0] && (strcmp(name, "k10temp") == 0 || strcmp(name, "coretemp") == 0 ||
+                             strcmp(name, "zenpower") == 0 || strcmp(name, "cpu_thermal") == 0)) {
+            char tp[256];
+            snprintf(tp, sizeof(tp), "%s/temp1_input", dir);
+            if (access(tp, R_OK) == 0) snprintf(cpu_path, sizeof(cpu_path), "%s", tp);
+        }
+        /* NVMe SSD temps */
+        else if (strcmp(name, "nvme") == 0 && nnvme < 6) {
+            char tp[256];
+            snprintf(tp, sizeof(tp), "%s/temp1_input", dir);
+            if (access(tp, R_OK) == 0) {
+                char devlink[256], model[64] = "", bdev[32] = "";
+                snprintf(devlink, sizeof(devlink), "%s/device/model", dir);
+                read_file_str(devlink, model, sizeof(model));
+                char dl2[256], realp[PATH_MAX];
+                snprintf(dl2, sizeof(dl2), "%s/device", dir);
+                if (realpath(dl2, realp)) {
+                    const char *base = strrchr(realp, '/');
+                    if (base && strncmp(base + 1, "nvme", 4) == 0)
+                        snprintf(bdev, sizeof(bdev), "%.15sn1", base + 1);
+                }
+                snprintf(nvmes[nnvme].path, sizeof(nvmes[nnvme].path), "%s", tp);
+                snprintf(nvmes[nnvme].bdev, sizeof(nvmes[nnvme].bdev), "%s", bdev);
+                if (model[0]) {
+                    char *sp = strstr(model, " SSD"); if (sp) *sp = 0;
+                    snprintf(nvmes[nnvme].label, sizeof(nvmes[nnvme].label), "SSD %.20s", model);
+                } else {
+                    snprintf(nvmes[nnvme].label, sizeof(nvmes[nnvme].label), "NVMe %d", nnvme + 1);
+                }
+                nnvme++;
+            }
+        }
+        /* DDR5 RAM temp */
+        else if (!ddr_path[0] && (strcmp(name, "spd5118") == 0 || strcmp(name, "jc42") == 0)) {
+            char tp[256];
+            snprintf(tp, sizeof(tp), "%s/temp1_input", dir);
+            if (access(tp, R_OK) == 0) snprintf(ddr_path, sizeof(ddr_path), "%s", tp);
+        }
+        /* Motherboard Super-I/O temps + fans */
+        else if (strncmp(name, "nct", 3) == 0 || strncmp(name, "it87", 4) == 0 ||
+                 strncmp(name, "asus", 4) == 0 || strncmp(name, "gigabyte", 8) == 0 ||
+                 strncmp(name, "msi", 3) == 0 || strcmp(name, "acpitz") == 0) {
+            if (!board_path[0]) {
+                for (int i = 1; i <= 4; i++) {
+                    char tp[256]; long long v = 0;
+                    snprintf(tp, sizeof(tp), "%s/temp%d_input", dir, i);
+                    if (read_file_ll(tp, &v) && v >= 15000 && v <= 90000) {
+                        snprintf(board_path, sizeof(board_path), "%s", tp);
+                        break;
+                    }
+                }
+            }
+            for (int i = 1; i <= 10 && g_st.nfans < MAX_FANS - 1; i++) {
+                char fp[256]; long long rpm = 0;
+                snprintf(fp, sizeof(fp), "%s/fan%d_input", dir, i);
+                if (!read_file_ll(fp, &rpm) || rpm < 100 || rpm > 12000) continue;
+                FanSrc *fs = &g_st.fans[g_st.nfans++];
+                memset(fs, 0, sizeof(*fs));
+                snprintf(fs->rpm_path, sizeof(fs->rpm_path), "%s", fp);
+                char lp[256], lbl[48] = "";
+                snprintf(lp, sizeof(lp), "%s/fan%d_label", dir, i);
+                if (read_file_str(lp, lbl, sizeof(lbl)) && lbl[0])
+                    snprintf(fs->label, sizeof(fs->label), "%.47s", lbl);
+                else
+                    snprintf(fs->label, sizeof(fs->label), "Fan %d", g_st.nfans);
+                char pw[256];
+                snprintf(pw, sizeof(pw), "%s/pwm%d", dir, i);
+                if (access(pw, R_OK) == 0) snprintf(fs->pwm_path, sizeof(fs->pwm_path), "%s", pw);
+            }
+        }
+    }
+    closedir(d);
+
+    /* Add in clean visual order: CPU, NVMe(s), Board, DDR5 (GPU inserted right after CPU at render/sample) */
+    if (cpu_path[0]) add_temp_src("CPU", cpu_path, 90.0, true, false, NULL);
+    for (int i = 0; i < nnvme; i++) add_temp_src(nvmes[i].label, nvmes[i].path, 75.0, false, true, nvmes[i].bdev);
+    if (board_path[0]) {
+        add_temp_src("Board", board_path, 75.0, false, false, NULL);
+        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "Board") == 0) g_st.temps[g_st.ntemps - 1].slow = 2;
+    }
+    if (ddr_path[0]) {
+        add_temp_src("DDR5", ddr_path, 65.0, false, false, NULL);
+        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "DDR5") == 0) g_st.temps[g_st.ntemps - 1].slow = 1;
+    }
+}
+
+static void strip_part_suffix(const char *dev, char *out, size_t sz) {
+    const char *b = strrchr(dev, '/');
+    b = b ? b + 1 : dev;
+    size_t n = strlen(b);
+    if (n >= sz) n = sz - 1;
+    memcpy(out, b, n);
+    out[n] = 0;
+    size_t len = strlen(out);
+    if (strncmp(out, "nvme", 4) == 0 || strncmp(out, "mmcblk", 6) == 0) {
+        char *p = strrchr(out, 'p');
+        if (p && p > out + 4 && isdigit((unsigned char)p[1])) *p = 0;
+    } else {
+        while (len > 1 && isdigit((unsigned char)out[len - 1])) out[--len] = 0;
+    }
+}
+
+static void discover_disks(void) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f) && g_st.ndisks < MAX_DISKS) {
+        char dev[128], mnt[256], fstype[64];
+        if (sscanf(line, "%127s %255s %63s", dev, mnt, fstype) != 3) continue;
+        if (strncmp(dev, "/dev/", 5) != 0) continue;
+        if (strncmp(dev, "/dev/loop", 9) == 0 || strncmp(dev, "/dev/zram", 9) == 0) continue;
+        if (strcmp(mnt, "/boot") == 0 || strncmp(mnt, "/boot/", 6) == 0 || strcmp(mnt, "/efi") == 0) continue;
+        if (strcmp(fstype, "vfat") == 0 || strcmp(fstype, "squashfs") == 0 || strcmp(fstype, "iso9660") == 0) continue;
+
+        /* Unescape \040 spaces in /proc/mounts */
+        char umnt[256];
+        size_t o = 0;
+        for (size_t i = 0; mnt[i] && o + 1 < sizeof(umnt); ) {
+            if (mnt[i] == '\\' && mnt[i+1] == '0' && mnt[i+2] == '4' && mnt[i+3] == '0') {
+                umnt[o++] = ' '; i += 4;
+            } else umnt[o++] = mnt[i++];
+        }
+        umnt[o] = 0;
+
+        char bdev[32];
+        strip_part_suffix(dev, bdev, sizeof(bdev));
+        bool dup = false;
+        for (int i = 0; i < g_st.ndisks; i++) {
+            if (strcmp(g_st.disks[i].mount, umnt) == 0 ||
+                (strcmp(g_st.disks[i].bdev, bdev) == 0 && strcmp(umnt, "/") != 0)) {
+                dup = true; break;
+            }
+        }
+        if (dup) continue;
+        struct statvfs sv;
+        if (statvfs(umnt, &sv) != 0) continue;
+        double tot = (double)sv.f_blocks * (double)sv.f_frsize;
+        if (tot < 2e9) continue; /* skip tiny < 2GB partitions */
+
+        DiskSrc *ds = &g_st.disks[g_st.ndisks++];
+        memset(ds, 0, sizeof(*ds));
+        snprintf(ds->mount, sizeof(ds->mount), "%.127s", umnt);
+        snprintf(ds->bdev, sizeof(ds->bdev), "%.31s", bdev);
+        if (strcmp(umnt, "/") == 0) {
+            snprintf(ds->name, sizeof(ds->name), "System /");
+        } else {
+            const char *last = strrchr(umnt, '/');
+            snprintf(ds->name, sizeof(ds->name), "%.47s", (last && last[1]) ? last + 1 : umnt);
+        }
+        /* Match NVMe temp sensor if available */
+        for (int t = 0; t < g_st.ntemps; t++) {
+            if (g_st.temps[t].is_nvme && g_st.temps[t].dev_hint[0] &&
+                strcmp(g_st.temps[t].dev_hint, bdev) == 0) {
+                memcpy(ds->temp_path, g_st.temps[t].path, sizeof(ds->temp_path));
+                ds->temp_path[sizeof(ds->temp_path) - 1] = 0;
+                if (strcmp(umnt, "/") == 0) snprintf(g_st.temps[t].label, sizeof(g_st.temps[t].label), "NVMe /");
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void discover_network(Telemetry *tm) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (f) {
+        char line[256];
+        if (fgets(line, sizeof(line), f)) {
+            while (fgets(line, sizeof(line), f)) {
+                char iface[32];
+                unsigned long dest = 1, gw = 0;
+                if (sscanf(line, "%31s %lx %lx", iface, &dest, &gw) == 3 && dest == 0 && gw != 0) {
+                    snprintf(g_st.net_iface, sizeof(g_st.net_iface), "%s", iface);
+                    g_st.gw_ip = (uint32_t)gw;
+                    break;
+                }
+            }
+        }
+        fclose(f);
+    }
+    snprintf(tm->net_iface, sizeof(tm->net_iface), "%s", g_st.net_iface);
+    if (g_st.net_iface[0]) {
+        snprintf(g_st.net_rx_path, sizeof(g_st.net_rx_path), "/sys/class/net/%.31s/statistics/rx_bytes", g_st.net_iface);
+        snprintf(g_st.net_tx_path, sizeof(g_st.net_tx_path), "/sys/class/net/%.31s/statistics/tx_bytes", g_st.net_iface);
+    }
+
+    if (g_st.net_iface[0]) {
+        struct ifaddrs *ifa = NULL;
+        if (getifaddrs(&ifa) == 0) {
+            for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+                if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+                if (strcmp(p->ifa_name, g_st.net_iface) == 0) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+                    inet_ntop(AF_INET, &sin->sin_addr, tm->net_ip, sizeof(tm->net_ip));
+                    break;
+                }
+            }
+            freeifaddrs(ifa);
+        }
+    }
+
+    g_st.icmp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
+}
+
+static void discover_amd_gpu_fallback(Telemetry *tm) {
+    if (g_nv.ok) return;
+    for (int card = 0; card < 8; card++) {
+        char p[256], v[32];
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/vendor", card);
+        if (!read_file_str(p, v, sizeof(v))) continue;
+        if (strcmp(v, "0x1002") != 0 && strcmp(v, "0x8086") != 0) continue;
+        char busy[256];
+        snprintf(busy, sizeof(busy), "/sys/class/drm/card%d/device/gpu_busy_percent", card);
+        if (access(busy, R_OK) == 0) {
+            snprintf(g_st.amd_busy_path, sizeof(g_st.amd_busy_path), "%s", busy);
+            snprintf(g_st.amd_vram_used, sizeof(g_st.amd_vram_used), "/sys/class/drm/card%d/device/mem_info_vram_used", card);
+            snprintf(g_st.amd_vram_tot, sizeof(g_st.amd_vram_tot), "/sys/class/drm/card%d/device/mem_info_vram_total", card);
+            snprintf(tm->gpu_name, sizeof(tm->gpu_name), "%s GPU", strcmp(v, "0x1002") == 0 ? "AMD" : "Intel");
+            char hdir[256];
+            snprintf(hdir, sizeof(hdir), "/sys/class/drm/card%d/device/hwmon", card);
+            DIR *d = opendir(hdir);
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d))) {
+                    if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
+                    snprintf(g_st.amd_temp_path, sizeof(g_st.amd_temp_path), "%.180s/%.50s/temp1_input", hdir, de->d_name);
+                    snprintf(g_st.amd_pwr_path, sizeof(g_st.amd_pwr_path), "%.180s/%.50s/power1_input", hdir, de->d_name);
+                    break;
+                }
+                closedir(d);
+            }
+            break;
+        }
+    }
+}
+
+void data_init(Telemetry *tm, bool enable_nvml) {
+    memset(tm, 0, sizeof(*tm));
+    memset(&g_st, 0, sizeof(g_st));
+    g_st.icmp_fd = -1;
+    tm->connected = true;
+    tm->passo = 2.0;
+    tm->cpu_temp = tm->cpu_ghz = tm->cpu_w = NAN;
+    tm->gpu_temp = tm->gpu_w = tm->gpu_w_max = NAN;
+    tm->gpu_fan_pct = -1;
+    tm->gpu_enc = -1;
+    tm->net_ping = tm->net_gw = tm->net_jit = NAN;
+    tm->pot_cpu = tm->pot_gpu = tm->pot_tot = tm->pot_normal = tm->pot_idle = tm->pot_game = tm->pot_peak24 = NAN;
+    tm->fps = tm->fps_avg = tm->fps_low = NAN;
+
+    struct utsname u;
+    if (uname(&u) == 0) snprintf(tm->kernel, sizeof(tm->kernel), "%.47s", u.release);
+
+    discover_cpu_info(tm);
+    discover_hwmon();
+    discover_disks();
+    discover_network(tm);
+    if (enable_nvml) nvml_open(tm);
+    discover_amd_gpu_fallback(tm);
+    g_st.inited = true;
+}
+
+void data_shutdown(void) {
+    hot_close_all();
+    if (g_st.icmp_fd >= 0) { close(g_st.icmp_fd); g_st.icmp_fd = -1; }
+    if (g_nv.ok && g_nv.shutdown) g_nv.shutdown();
+    if (g_nv.dl) { dlclose(g_nv.dl); g_nv.dl = NULL; g_nv.ok = false; }
+}
+
+/* ---------------- Unprivileged Pure-C ICMP Ping (0 subprocesses!) ---------------- */
+
+static uint16_t icmp_cksum(const void *data, size_t len) {
+    const uint16_t *w = data;
+    uint32_t sum = 0;
+    while (len > 1) { sum += *w++; len -= 2; }
+    if (len) sum += *(const uint8_t *)w;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static double icmp_ping_ip(uint32_t ip_netorder, int timeout_ms) {
+    if (g_st.icmp_fd < 0 || ip_netorder == 0) return NAN;
+    /* Drain any stale replies */
+    char drain[128];
+    while (recv(g_st.icmp_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+
+    struct {
+        struct icmphdr hdr;
+        uint32_t magic;
+    } pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    uint16_t seq = ++g_st.ping_seq;
+    pkt.hdr.type = ICMP_ECHO;
+    pkt.hdr.code = 0;
+    pkt.hdr.un.echo.sequence = htons(seq);
+    pkt.magic = htonl(0x5043504Eu);
+    pkt.hdr.checksum = icmp_cksum(&pkt, sizeof(pkt));
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = ip_netorder;
+
+    double t0 = mono_sec();
+    if (sendto(g_st.icmp_fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0)
+        return NAN;
+
+    double deadline = t0 + timeout_ms * 0.001;
+    while (true) {
+        double rem = (deadline - mono_sec()) * 1000.0;
+        if (rem <= 0) return -1.0; /* timeout / lost */
+        struct pollfd pfd = { .fd = g_st.icmp_fd, .events = POLLIN };
+        int r = poll(&pfd, 1, (int)ceil(rem));
+        if (r <= 0) return -1.0;
+        unsigned char rbuf[128];
+        struct sockaddr_in src;
+        socklen_t slen = sizeof(src);
+        ssize_t n = recvfrom(g_st.icmp_fd, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&src, &slen);
+        if (n >= (ssize_t)sizeof(struct icmphdr) && src.sin_addr.s_addr == ip_netorder) {
+            const struct icmphdr *rh = (const struct icmphdr *)rbuf;
+            if (rh->type == ICMP_ECHOREPLY && ntohs(rh->un.echo.sequence) == seq) {
+                return (mono_sec() - t0) * 1000.0;
+            }
+        }
+    }
+}
+
+/* ---------------- Per-Sample Pure-C Collection (< 1 ms!) ---------------- */
+
+static void sample_cpu(Telemetry *tm, double dt) {
+    static char sbuf[16384];
+    if (read_hot("/proc/stat", sbuf, sizeof(sbuf)) > 0) {
+        int core_cnt = 0;
+        char *line = sbuf;
+        while (line && strncmp(line, "cpu", 3) == 0) {
+            char *next = strchr(line, '\n');
+            if (next) *next++ = 0;
+            int idx = -1;
+            char *q = line + 3;
+            if (*q == ' ') idx = 0;
+            else if (isdigit((unsigned char)*q)) {
+                idx = (int)strtol(q, &q, 10) + 1;
+                if (idx > MAX_CORES) { line = next; continue; }
+                if (idx > core_cnt) core_cnt = idx;
+            }
+            if (idx >= 0) {
+                unsigned long long f[8] = {0};
+                int nf = 0;
+                for (; nf < 8; nf++) {
+                    char *e;
+                    f[nf] = strtoull(q, &e, 10);
+                    if (e == q) break;
+                    q = e;
+                }
+                if (nf >= 4) {
+                    unsigned long long idle = f[3] + f[4];
+                    unsigned long long tot = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7];
+                    if (g_st.has_cpu_prev) {
+                        unsigned long long dtot = tot - g_st.prev_tot[idx];
+                        unsigned long long didle = idle - g_st.prev_idle[idx];
+                        double pct = dtot > 0 ? 100.0 * (double)(dtot - didle) / (double)dtot : 0.0;
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        if (idx == 0) tm->cpu_uso = pct;
+                        else tm->cores[idx - 1] = pct;
+                    }
+                    g_st.prev_tot[idx] = tot;
+                    g_st.prev_idle[idx] = idle;
+                }
+            }
+            line = next;
+        }
+        g_st.has_cpu_prev = true;
+        tm->ncores = core_cnt > 0 ? core_cnt : g_st.ncpus;
+    }
+
+    /* Peak clock GHz across online cores */
+    long long max_khz = 0;
+    for (int i = 0; i < g_st.ncpus; i++) {
+        char p[128]; long long khz = 0;
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", i);
+        if (read_hot_ll(p, &khz) && khz > max_khz) max_khz = khz;
+    }
+    if (max_khz > 0) tm->cpu_ghz = max_khz / 1e6;
+
+    /* Load 1m */
+    char buf[128];
+    if (read_hot_str("/proc/loadavg", buf, sizeof(buf))) tm->cpu_load = strtod(buf, NULL);
+
+    /* PSI CPU */
+    if (read_hot_str("/proc/pressure/cpu", buf, sizeof(buf))) {
+        char *p = strstr(buf, "avg10=");
+        if (p) tm->cpu_psi = strtod(p + 6, NULL);
+    }
+
+    /* CPU Package Watts */
+    if (g_st.cpu_pwr_path[0]) {
+        long long v = 0;
+        if (read_hot_ll(g_st.cpu_pwr_path, &v)) {
+            if (g_st.cpu_pwr_is_rapl) {
+                if (g_st.has_rapl_prev && dt > 0.1 && (unsigned long long)v >= g_st.prev_rapl_uj) {
+                    tm->cpu_w = ((double)((unsigned long long)v - g_st.prev_rapl_uj) / 1e6) / dt;
+                }
+                g_st.prev_rapl_uj = (unsigned long long)v;
+                g_st.has_rapl_prev = true;
+            } else {
+                /* hwmon is normally µW, but Ryzen 7000/9000 desktop amdgpu PPT reports mW (< 400000) */
+                tm->cpu_w = (v > 0 && v < 400000) ? (v / 1000.0) : (v / 1e6);
+            }
+        }
+    }
+}
+
+static void sample_mem(Telemetry *tm) {
+    static char mbuf[8192];
+    if (read_hot("/proc/meminfo", mbuf, sizeof(mbuf)) <= 0) return;
+    double tot=0, avail=0, buf=0, cach=0, srecl=0, stot=0, sfree=0;
+    static const struct { const char *k; size_t n; int slot; } keys[] = {
+        {"MemTotal:", 9, 0}, {"MemAvailable:", 13, 1}, {"Buffers:", 8, 2}, {"Cached:", 7, 3},
+        {"SReclaimable:", 13, 4}, {"SwapTotal:", 10, 5}, {"SwapFree:", 9, 6}
+    };
+    double *dst[7] = {&tot, &avail, &buf, &cach, &srecl, &stot, &sfree};
+    int found = 0;
+    for (char *line = mbuf; line && *line && found < 7; ) {
+        char *next = strchr(line, '\n');
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            if (strncmp(line, keys[i].k, keys[i].n) == 0) {
+                *dst[keys[i].slot] = strtod(line + keys[i].n, NULL);
+                found++;
+                break;
+            }
+        }
+        line = next ? next + 1 : NULL;
+    }
+    tm->ram_tot_kb = tot;
+    tm->ram_disp_kb = avail;
+    tm->ram_used_kb = fmax(0, tot - avail);
+    tm->ram_cache_kb = buf + cach + srecl;
+    tm->ram_swap_kb = fmax(0, stot - sfree);
+
+    char pbuf[128];
+    if (read_hot_str("/proc/pressure/memory", pbuf, sizeof(pbuf))) {
+        char *p = strstr(pbuf, "avg10=");
+        if (p) tm->ram_psi = strtod(p + 6, NULL);
+    }
+}
+
+static int cmp_prog_desc(const void *a, const void *b) {
+    double va = ((const ProgItem *)a)->val;
+    double vb = ((const ProgItem *)b)->val;
+    return (vb > va) - (vb < va);
+}
+
+static void sample_gpu(Telemetry *tm, double now) {
+    if (g_nv.ok) {
+        /* NVML fan and power limit calls cost ~0.3 ms each on this driver: read them rarely */
+        bool slow = due(&g_st.t_gpu_slow, now, g_st.fast ? 10.0 : 60.0);
+        tm->gpu_ok = true;
+        nvmlUtilization_t u = {0, 0};
+        if (g_nv.util && g_nv.util(g_nv.dev, &u) == 0) tm->gpu_uso = u.gpu;
+        unsigned int t = 0;
+        if (g_nv.temp && g_nv.temp(g_nv.dev, 0, &t) == 0) {
+            tm->gpu_temp = (double)t;
+            if (tm->gpu_temp > g_st.gpu_max_c) g_st.gpu_max_c = tm->gpu_temp;
+        }
+        nvmlMemory_t m = {0, 0, 0};
+        if (g_nv.mem && g_nv.mem(g_nv.dev, &m) == 0) {
+            tm->vram_mib = (double)m.used / (1024.0 * 1024.0);
+            tm->vram_tot_mib = (double)m.total / (1024.0 * 1024.0);
+        }
+        unsigned int mw = 0;
+        if (g_nv.pwr && g_nv.pwr(g_nv.dev, &mw) == 0) tm->gpu_w = mw / 1000.0;
+        if (slow && g_nv.pwr_lim && g_nv.pwr_lim(g_nv.dev, &mw) == 0) tm->gpu_w_max = mw / 1000.0;
+        unsigned int fp = 0;
+        if (slow && g_nv.fan_pct && g_nv.fan_pct(g_nv.dev, &fp) == 0) tm->gpu_fan_pct = (int)fp;
+        if (slow && g_nv.fan_rpm) {
+            nvmlFanSpeedInfo_t fi = { (unsigned int)sizeof(fi) | (1u << 24), 0, 0 };
+            if (g_nv.fan_rpm(g_nv.dev, &fi) == 0) tm->gpu_rpm = (int)fi.speed;
+        }
+        unsigned int clk = 0;
+        if (g_nv.clock && g_nv.clock(g_nv.dev, 0, &clk) == 0) tm->gpu_mhz = (int)clk;
+        unsigned int enc = 0, sp = 0;
+        if (g_nv.enc && g_nv.enc(g_nv.dev, &enc, &sp) == 0) tm->gpu_enc = (int)enc;
+        unsigned int pg = 0, pw = 0;
+        if (slow && g_nv.pcie_gen && g_nv.pcie_gen(g_nv.dev, &pg) == 0) tm->pcie_gen = (int)pg;
+        if (slow && g_nv.pcie_w && g_nv.pcie_w(g_nv.dev, &pw) == 0) tm->pcie_w = (int)pw;
+        unsigned long long thr = 0;
+        tm->fr_pwr = tm->fr_temp = tm->fr_hw = 0;
+        if (g_nv.throttle && g_nv.throttle(g_nv.dev, &thr) == 0) {
+            if (thr & 0x04ULL) tm->fr_pwr = 100;
+            if (thr & 0x60ULL) tm->fr_temp = 100;
+            if (thr & 0x08ULL) tm->fr_hw = 100;
+        }
+
+        /* Top VRAM processes: refreshed with the process list */
+        if (!slow) return;
+        tm->nprog_vram = 0;
+        ProgItem agg[32];
+        int nagg = 0;
+        unsigned int cnt = 32;
+        nvmlProcV3_t p3[32];
+        nvmlProcV1_t p1[32];
+        int got = 0;
+        bool use_v3 = false;
+        if (g_nv.procs_v3 && g_nv.procs_v3(g_nv.dev, &cnt, p3) == 0) { got = (int)cnt; use_v3 = true; }
+        else if (g_nv.procs_v1) {
+            cnt = 32;
+            if (g_nv.procs_v1(g_nv.dev, &cnt, p1) == 0) got = (int)cnt;
+        }
+        for (int i = 0; i < got; i++) {
+            unsigned int pid = use_v3 ? p3[i].pid : p1[i].pid;
+            unsigned long long bytes = use_v3 ? p3[i].usedGpuMemory : p1[i].usedGpuMemory;
+            if (bytes == 0 || bytes == ~0ULL) continue;
+            double mib = (double)bytes / (1024.0 * 1024.0);
+            char cpath[64], comm[64] = "";
+            snprintf(cpath, sizeof(cpath), "/proc/%u/comm", pid);
+            if (!read_file_str(cpath, comm, sizeof(comm))) snprintf(comm, sizeof(comm), "pid %u", pid);
+            const char *nm = friendly_proc_name(comm);
+            int idx = -1;
+            for (int j = 0; j < nagg; j++) if (strcmp(agg[j].name, nm) == 0) { idx = j; break; }
+            if (idx >= 0) { agg[idx].val += mib; agg[idx].count++; }
+            else if (nagg < 32) {
+                snprintf(agg[nagg].name, sizeof(agg[nagg].name), "%.39s", nm);
+                agg[nagg].val = mib;
+                agg[nagg].count = 1;
+                nagg++;
+            }
+        }
+        if (nagg > 1) qsort(agg, (size_t)nagg, sizeof(ProgItem), cmp_prog_desc);
+        tm->nprog_vram = nagg > MAX_PROGS ? MAX_PROGS : nagg;
+        for (int i = 0; i < tm->nprog_vram; i++) tm->prog_vram[i] = agg[i];
+        return;
+    }
+
+    /* AMD / Intel DRM fallback */
+    tm->nprog_vram = 0;
+    if (g_st.amd_busy_path[0]) {
+        long long v = 0;
+        tm->gpu_ok = true;
+        if (read_hot_ll(g_st.amd_busy_path, &v)) tm->gpu_uso = (double)v;
+        if (g_st.amd_temp_path[0] && read_hot_ll(g_st.amd_temp_path, &v)) {
+            tm->gpu_temp = v / 1000.0;
+            if (tm->gpu_temp > g_st.gpu_max_c) g_st.gpu_max_c = tm->gpu_temp;
+        }
+        if (g_st.amd_pwr_path[0] && read_hot_ll(g_st.amd_pwr_path, &v)) tm->gpu_w = v / 1e6;
+        if (read_hot_ll(g_st.amd_vram_used, &v)) tm->vram_mib = v / (1024.0 * 1024.0);
+        if (read_hot_ll(g_st.amd_vram_tot, &v)) tm->vram_tot_mib = v / (1024.0 * 1024.0);
+    }
+}
+
+static void sample_thermals_fans(Telemetry *tm, double now) {
+    tm->ntemps = 0;
+    bool inserted_gpu = false;
+    bool slow_temp = due(&g_st.t_slow_temp, now, 60.0);
+    /* A Super I/O read (nct6799 and friends) makes the driver refresh the whole chip
+       over the LPC bus, about 5 ms of CPU. Board temp and board fans share one refresh:
+       every 5 minutes when idle, every minute while a game runs. */
+    bool fans_now = due(&g_st.t_fans, now, g_st.fast ? 60.0 : 300.0);
+    for (int i = 0; i < g_st.ntemps && tm->ntemps < MAX_TEMPS; i++) {
+        TempSrc *s = &g_st.temps[i];
+        double c;
+        bool skip = (s->slow == 1 && !slow_temp) || (s->slow == 2 && !fans_now);
+        if (skip && s->has_last) {
+            c = s->last_c;
+        } else {
+            long long mc = 0;
+            if (!read_hot_ll(s->path, &mc)) continue;
+            c = mc / 1000.0;
+            s->last_c = c;
+            s->has_last = true;
+        }
+        if (c > s->max_seen) s->max_seen = c;
+        if (s->is_cpu) tm->cpu_temp = c;
+
+        TempItem *it = &tm->temps[tm->ntemps++];
+        snprintf(it->label, sizeof(it->label), "%.47s", s->label);
+        it->c = c;
+        it->lim = s->lim;
+        it->max24 = s->max_seen;
+        it->has_max24 = true;
+        it->nv = c >= s->lim ? 3 : c >= s->lim - 7 ? 2 : c >= s->lim - 14 ? 1 : 0;
+
+        /* Insert GPU temp immediately after CPU temp */
+        if (s->is_cpu && tm->gpu_ok && !isnan(tm->gpu_temp) && tm->ntemps < MAX_TEMPS) {
+            TempItem *gt = &tm->temps[tm->ntemps++];
+            snprintf(gt->label, sizeof(gt->label), "GPU");
+            gt->c = tm->gpu_temp;
+            gt->lim = 85.0;
+            gt->max24 = g_st.gpu_max_c;
+            gt->has_max24 = true;
+            gt->nv = gt->c >= 86 ? 3 : gt->c >= 80 ? 2 : gt->c >= 74 ? 1 : 0;
+            inserted_gpu = true;
+        }
+    }
+    if (!inserted_gpu && tm->gpu_ok && !isnan(tm->gpu_temp) && tm->ntemps < MAX_TEMPS) {
+        TempItem *gt = &tm->temps[tm->ntemps++];
+        snprintf(gt->label, sizeof(gt->label), "GPU");
+        gt->c = tm->gpu_temp;
+        gt->lim = 85.0;
+        gt->max24 = g_st.gpu_max_c;
+        gt->has_max24 = true;
+        gt->nv = gt->c >= 86 ? 3 : gt->c >= 80 ? 2 : gt->c >= 74 ? 1 : 0;
+    }
+
+    tm->nfans = 0;
+    if (tm->gpu_ok && (tm->gpu_rpm > 0 || tm->gpu_fan_pct >= 0) && tm->nfans < MAX_FANS) {
+        FanItem *fi = &tm->fans[tm->nfans++];
+        snprintf(fi->label, sizeof(fi->label), "GPU Fan");
+        fi->rpm = tm->gpu_rpm;
+        fi->pct = tm->gpu_fan_pct;
+        fi->nv = 0;
+    }
+    for (int i = 0; i < g_st.nfans && tm->nfans < MAX_FANS; i++) {
+        FanSrc *fs = &g_st.fans[i];
+        if (fans_now) {
+            long long rpm = 0;
+            if (!read_hot_ll(fs->rpm_path, &rpm)) { fs->rpm = -1; continue; }
+            fs->rpm = (int)rpm;
+            fs->pct = -1;
+            if (fs->pwm_path[0]) {
+                long long pwm = 0;
+                if (read_hot_ll(fs->pwm_path, &pwm)) fs->pct = (int)lround(pwm * 100.0 / 255.0);
+            }
+        }
+        if (fs->rpm < 0) continue;
+        FanItem *fi = &tm->fans[tm->nfans++];
+        snprintf(fi->label, sizeof(fi->label), "%.47s", fs->label);
+        fi->rpm = fs->rpm;
+        fi->pct = fs->pct;
+        fi->nv = 0;
+    }
+}
+
+static void sample_disks(Telemetry *tm, double dt, double now) {
+    /* Read /proc/diskstats once for all disks */
+    typedef struct { char name[32]; unsigned long long rsec, wsec, iot; } DStat;
+    DStat ds_arr[32];
+    int nds = 0;
+    static char dbuf[16384];
+    if (read_hot("/proc/diskstats", dbuf, sizeof(dbuf)) > 0) {
+        char *line = dbuf;
+        while (line && *line && nds < 32) {
+            char *nextl = strchr(line, '\n');
+            if (nextl) *nextl++ = 0;
+            unsigned int maj, min;
+            char name[32];
+            unsigned long long rd, rmg, rsec, rt, wr, wmg, wsec, wt, cur, iot;
+            /* Cheap name check first: only our disks get the full parse */
+            const char *q = line;
+            for (int fld = 0; fld < 2; fld++) {
+                while (*q == ' ') q++;
+                while (*q && *q != ' ') q++;
+            }
+            while (*q == ' ') q++;
+            bool ours = false;
+            for (int i = 0; i < g_st.ndisks && !ours; i++) {
+                size_t bl = strlen(g_st.disks[i].bdev);
+                if (bl && strncmp(q, g_st.disks[i].bdev, bl) == 0 && q[bl] == ' ') ours = true;
+            }
+            if (!ours) { line = nextl; continue; }
+            if (sscanf(line, "%u %u %31s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &maj, &min, name, &rd, &rmg, &rsec, &rt, &wr, &wmg, &wsec, &wt, &cur, &iot) == 13) {
+                for (int i = 0; i < g_st.ndisks; i++) {
+                    if (strcmp(g_st.disks[i].bdev, name) == 0) {
+                        snprintf(ds_arr[nds].name, sizeof(ds_arr[nds].name), "%s", name);
+                        ds_arr[nds].rsec = rsec;
+                        ds_arr[nds].wsec = wsec;
+                        ds_arr[nds].iot = iot;
+                        nds++;
+                        break;
+                    }
+                }
+            }
+            line = nextl;
+        }
+    }
+
+    bool space_now = due(&g_st.t_space, now, 60.0);
+    tm->ndisks = 0;
+    for (int i = 0; i < g_st.ndisks && tm->ndisks < MAX_DISKS; i++) {
+        DiskSrc *src = &g_st.disks[i];
+        if (space_now || !src->has_space) {
+            struct statvfs sv;
+            if (statvfs(src->mount, &sv) != 0) { src->has_space = false; continue; }
+            src->total_b = (double)sv.f_blocks * (double)sv.f_frsize;
+            src->free_b  = (double)sv.f_bavail * (double)sv.f_frsize;
+            src->has_space = true;
+        }
+        DiskItem *d = &tm->disks[tm->ndisks++];
+        memset(d, 0, sizeof(*d));
+        snprintf(d->name, sizeof(d->name), "%.47s", src->name);
+        d->total_b = src->total_b;
+        d->free_b  = src->free_b;
+        d->used_pct = d->total_b > 0 ? 100.0 * (d->total_b - d->free_b) / d->total_b : 0;
+        d->smart_pct = -1;
+        d->nv = d->used_pct >= 95 ? 3 : d->used_pct >= 90 ? 2 : d->used_pct >= 84 ? 1 : 0;
+
+        if (src->temp_path[0]) {
+            long long mc = 0;
+            if (read_hot_ll(src->temp_path, &mc)) d->temp_c = mc / 1000.0;
+        }
+        for (int j = 0; j < nds; j++) {
+            if (strcmp(ds_arr[j].name, src->bdev) == 0) {
+                if (src->has_prev && dt > 0.1) {
+                    d->read_mbs  = (double)(ds_arr[j].rsec - src->prev_rsec) * 512.0 / (1048576.0 * dt);
+                    d->write_mbs = (double)(ds_arr[j].wsec - src->prev_wsec) * 512.0 / (1048576.0 * dt);
+                    d->busy_pct  = fmin(100.0, (double)(ds_arr[j].iot - src->prev_ioticks) / (dt * 10.0));
+                }
+                src->prev_rsec = ds_arr[j].rsec;
+                src->prev_wsec = ds_arr[j].wsec;
+                src->prev_ioticks = ds_arr[j].iot;
+                src->has_prev = true;
+                break;
+            }
+        }
+    }
+}
+
+static void sample_net(Telemetry *tm, double dt) {
+    long long rxl = 0, txl = 0;
+    if (g_st.net_rx_path[0] && read_hot_ll(g_st.net_rx_path, &rxl) && read_hot_ll(g_st.net_tx_path, &txl)) {
+        unsigned long long rx = (unsigned long long)rxl, tx = (unsigned long long)txl;
+        if (g_st.has_net_prev && dt > 0.1 && rx >= g_st.prev_rx && tx >= g_st.prev_tx) {
+            double drx = (double)(rx - g_st.prev_rx);
+            double dtx = (double)(tx - g_st.prev_tx);
+            tm->net_rx_mbit = (drx * 8.0) / (1e6 * dt);
+            tm->net_tx_mbit = (dtx * 8.0) / (1e6 * dt);
+            tm->net_today_rx += drx;
+            tm->net_today_tx += dtx;
+        }
+        g_st.prev_rx = rx;
+        g_st.prev_tx = tx;
+        g_st.has_net_prev = true;
+    }
+
+    /* Native unprivileged ICMP pings (fast caps so input never stalls) */
+    tm->net_gw = icmp_ping_ip(g_st.gw_ip, 15);
+    struct in_addr cf;
+    inet_pton(AF_INET, "1.1.1.1", &cf);
+    double p = icmp_ping_ip(cf.s_addr, 35);
+    tm->net_ping = p;
+
+    if (!isnan(p)) {
+        g_st.ping_hist[g_st.ping_idx] = p;
+        g_st.ping_idx = (g_st.ping_idx + 1) % 30;
+        if (g_st.ping_n < 30) g_st.ping_n++;
+
+        int lost = 0;
+        double prev_g = -1, jit_sum = 0;
+        int jit_n = 0;
+        for (int i = 0; i < g_st.ping_n; i++) {
+            double v = g_st.ping_hist[i];
+            if (v < 0) lost++;
+            else {
+                if (prev_g >= 0) { jit_sum += fabs(v - prev_g); jit_n++; }
+                prev_g = v;
+            }
+        }
+        tm->net_loss = g_st.ping_n > 0 ? 100.0 * lost / g_st.ping_n : 0.0;
+        tm->net_jit = jit_n > 0 ? jit_sum / jit_n : NAN;
+    }
+    tm->nv_net = (tm->net_ping < 0) ? 3 : (tm->net_loss >= 5 || tm->net_ping >= 150) ? 2 :
+                 (tm->net_loss >= 1 || tm->net_ping >= 90) ? 1 : 0;
+}
+
+static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+
+    g_st.proc_gen++;
+    ProgItem ram_agg[64], cpu_agg[64];
+    int nram = 0, ncpu = 0;
+    char found_game[64] = "";
+
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid <= 2) continue;
+
+        char sp[64], buf[512];
+        snprintf(sp, sizeof(sp), "/proc/%d/stat", pid);
+        int fd = open(sp, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+
+        char *lp = strchr(buf, '(');
+        char *rp = strrchr(buf, ')');
+        if (!lp || !rp || rp <= lp + 1) continue;
+        char comm[40];
+        size_t clen = (size_t)(rp - lp - 1);
+        if (clen >= sizeof(comm)) clen = sizeof(comm) - 1;
+        memcpy(comm, lp + 1, clen);
+        comm[clen] = 0;
+
+        /* Skip kernel threads / ourselves */
+        unsigned long long ut=0, st=0;
+        long rss_pages = 0;
+        /* Fields after ") ": state(1) ppid(2) pgrp(3) sess(4) tty(5) tpgid(6) flags(7)
+           minflt(8) cminflt(9) majflt(10) cmajflt(11) utime(12) stime(13) cutime(14) cstime(15)
+           prio(16) nice(17) nthr(18) itreal(19) start(20) vsize(21) rss(22) */
+        const char *p = rp + 2;
+        int fld = 1;
+        while (*p && fld <= 22) {
+            if (fld == 12) ut = strtoull(p, NULL, 10);
+            else if (fld == 13) st = strtoull(p, NULL, 10);
+            else if (fld == 22) { rss_pages = strtol(p, NULL, 10); break; }
+            while (*p && *p != ' ') p++;
+            while (*p == ' ') p++;
+            fld++;
+        }
+        if (rss_pages <= 0) continue;
+
+        /* Private RSS via /proc/<pid>/statm (rss - shared, avoids double-counting Chrome!).
+           Private is never above RSS, so small processes skip this second read. */
+        long priv_pages = rss_pages;
+        char mp[64], mbuf[96];
+        snprintf(mp, sizeof(mp), "/proc/%d/statm", pid);
+        if ((double)rss_pages * (double)g_st.page_kb >= 24576.0 && read_file_str(mp, mbuf, sizeof(mbuf))) {
+            long sz_p = 0, rs_p = 0, sh_p = 0;
+            if (sscanf(mbuf, "%ld %ld %ld", &sz_p, &rs_p, &sh_p) == 3 && rs_p >= sh_p) {
+                priv_pages = rs_p - sh_p;
+            }
+        }
+        double ram_kb = (double)priv_pages * (double)g_st.page_kb;
+        unsigned long long ticks = ut + st;
+        double cpu_pct = 0.0;
+
+        /* Hash slot lookup for previous CPU ticks */
+        unsigned h = ((unsigned)pid * 2654435761u) & 1023u;
+        for (int probe = 0; probe < 16; probe++) {
+            unsigned idx = (h + (unsigned)probe) & 1023u;
+            if (g_st.pid_tbl[idx].pid == pid) {
+                if (g_st.pid_tbl[idx].gen == g_st.proc_gen - 1 && dt > 0.1 && ticks >= g_st.pid_tbl[idx].ticks) {
+                    cpu_pct = 100.0 * (double)(ticks - g_st.pid_tbl[idx].ticks) / ((double)g_st.clk_tck * dt * g_st.ncpus);
+                }
+                g_st.pid_tbl[idx].ticks = ticks;
+                g_st.pid_tbl[idx].gen = g_st.proc_gen;
+                break;
+            }
+            if (g_st.pid_tbl[idx].gen < g_st.proc_gen - 1 || g_st.pid_tbl[idx].pid == 0) {
+                g_st.pid_tbl[idx].pid = pid;
+                g_st.pid_tbl[idx].ticks = ticks;
+                g_st.pid_tbl[idx].gen = g_st.proc_gen;
+                break;
+            }
+        }
+
+        const char *nm = friendly_proc_name(comm);
+        if (ram_kb >= 24576.0) { /* >= 24 MiB */
+            int idx = -1;
+            for (int j = 0; j < nram; j++) if (strcmp(ram_agg[j].name, nm) == 0) { idx = j; break; }
+            if (idx >= 0) { ram_agg[idx].val += ram_kb; ram_agg[idx].count++; }
+            else if (nram < 64) {
+                snprintf(ram_agg[nram].name, sizeof(ram_agg[nram].name), "%.39s", nm);
+                ram_agg[nram].val = ram_kb; ram_agg[nram].count = 1; nram++;
+            }
+        }
+        if (cpu_pct >= 0.15) {
+            int idx = -1;
+            for (int j = 0; j < ncpu; j++) if (strcmp(cpu_agg[j].name, nm) == 0) { idx = j; break; }
+            if (idx >= 0) { cpu_agg[idx].val += cpu_pct; cpu_agg[idx].count++; }
+            else if (ncpu < 64) {
+                snprintf(cpu_agg[ncpu].name, sizeof(cpu_agg[ncpu].name), "%.39s", nm);
+                cpu_agg[ncpu].val = cpu_pct; cpu_agg[ncpu].count = 1; ncpu++;
+            }
+        }
+
+        /* Lightweight Steam game detector (only inspects heavy procs > 250 MiB) */
+        if (!found_game[0] && ram_kb > 262144.0) {
+            char cp[64], cmd[512];
+            snprintf(cp, sizeof(cp), "/proc/%d/cmdline", pid);
+            int cfd = open(cp, O_RDONLY | O_CLOEXEC);
+            if (cfd >= 0) {
+                ssize_t cn = read(cfd, cmd, sizeof(cmd) - 1);
+                close(cfd);
+                if (cn > 0) {
+                    for (ssize_t k = 0; k < cn; k++) if (cmd[k] == 0) cmd[k] = ' ';
+                    cmd[cn] = 0;
+                    char *sc = strstr(cmd, "steamapps/common/");
+                    if (sc) {
+                        sc += 17;
+                        char *sl = strchr(sc, '/');
+                        size_t gl = sl ? (size_t)(sl - sc) : strlen(sc);
+                        if (gl > 0 && gl < sizeof(found_game)) {
+                            memcpy(found_game, sc, gl);
+                            found_game[gl] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    closedir(d);
+
+    if (nram > 1) qsort(ram_agg, (size_t)nram, sizeof(ProgItem), cmp_prog_desc);
+    if (ncpu > 1) qsort(cpu_agg, (size_t)ncpu, sizeof(ProgItem), cmp_prog_desc);
+    tm->nprog_ram = nram > MAX_PROGS ? MAX_PROGS : nram;
+    tm->nprog_cpu = ncpu > MAX_PROGS ? MAX_PROGS : ncpu;
+    for (int i = 0; i < tm->nprog_ram; i++) tm->prog_ram[i] = ram_agg[i];
+    for (int i = 0; i < tm->nprog_cpu; i++) tm->prog_cpu[i] = cpu_agg[i];
+
+    if (found_game[0]) {
+        if (!tm->game_active || strcmp(g_st.game_name, found_game) != 0) {
+            snprintf(g_st.game_name, sizeof(g_st.game_name), "%.63s", found_game);
+            g_st.game_start_mono = now_mono;
+        }
+        tm->game_active = true;
+        snprintf(tm->game_name, sizeof(tm->game_name), "%.63s", g_st.game_name);
+        tm->game_dur = now_mono - g_st.game_start_mono;
+        if (tm->gpu_uso >= 92) snprintf(tm->garg_type, sizeof(tm->garg_type), "gpu");
+        else if (tm->cpu_uso >= 80) { snprintf(tm->garg_type, sizeof(tm->garg_type), "cpu"); snprintf(tm->garg_thread, sizeof(tm->garg_thread), "CPU"); tm->garg_pct = (int)tm->cpu_uso; }
+        else snprintf(tm->garg_type, sizeof(tm->garg_type), "equilibrado");
+    } else {
+        tm->game_active = false;
+        tm->has_fps = false;
+    }
+}
+
+void data_sample(Telemetry *tm) {
+    if (!g_st.inited) data_init(tm, true);
+    double now_mono = mono_sec();
+    double dt = g_st.last_mono > 0 ? (now_mono - g_st.last_mono) : 0.0;
+    g_st.last_mono = now_mono;
+    tm->t = (double)time(NULL);
+    tm->seq++;
+    tm->connected = true;
+    tm->has_data = true;
+
+    g_st.fast = tm->game_active;
+    sample_cpu(tm, dt);
+    sample_mem(tm);
+    sample_gpu(tm, now_mono);
+    sample_thermals_fans(tm, now_mono);
+    sample_disks(tm, dt, now_mono);
+    sample_net(tm, dt);
+    /* Walking every process is the most expensive reading: once a minute when idle,
+       every 10 s while a game runs. CPU % is then the average over that window. */
+    {
+        static double last_scan_mono;
+        bool scan = due(&g_st.t_procs, now_mono, g_st.fast ? 10.0 : 60.0);
+        if (g_st.proc_gen < 2) scan = true;   /* first two walks back to back: CPU % shows at once */
+        if (scan) {
+            double sdt = last_scan_mono > 0 ? now_mono - last_scan_mono : 0.0;
+            last_scan_mono = now_mono;
+            sample_procs_and_game(tm, sdt, now_mono);
+        } else if (tm->game_active) {
+            tm->game_dur = now_mono - g_st.game_start_mono;
+        }
+    }
+
+    /* Power aggregation */
+    double cw = isnan(tm->cpu_w) ? 0.0 : tm->cpu_w;
+    double gw = isnan(tm->gpu_w) ? 0.0 : tm->gpu_w;
+    if (!isnan(tm->cpu_w) || !isnan(tm->gpu_w)) {
+        tm->has_power = true;
+        tm->pot_cpu = tm->cpu_w;
+        tm->pot_gpu = tm->gpu_w;
+        tm->pot_tot = cw + gw;
+        if (g_st.pot_ema <= 0) g_st.pot_ema = tm->pot_tot;
+        else g_st.pot_ema = g_st.pot_ema * 0.96 + tm->pot_tot * 0.04;
+        if (tm->pot_tot > g_st.pot_peak) g_st.pot_peak = tm->pot_tot;
+        if (dt > 0.1 && dt < 30.0) g_st.pot_wh += tm->pot_tot * dt / 3600.0;
+        tm->pot_normal = g_st.pot_ema;
+        tm->pot_peak24 = g_st.pot_peak;
+        tm->pot_today_wh = g_st.pot_wh;
+    }
+
+    /* Uptime */
+    char ubuf[64];
+    if (read_hot_str("/proc/uptime", ubuf, sizeof(ubuf))) tm->uptime = strtod(ubuf, NULL);
+
+    /* Alert evaluation */
+    double ram_pct = tm->ram_tot_kb > 0 ? 100.0 * tm->ram_used_kb / tm->ram_tot_kb : 0;
+    double vram_pct = tm->vram_tot_mib > 0 ? 100.0 * tm->vram_mib / tm->vram_tot_mib : 0;
+    tm->nv_cpu  = (!isnan(tm->cpu_temp) && tm->cpu_temp >= 92) ? 3 : (!isnan(tm->cpu_temp) && tm->cpu_temp >= 85) ? 2 : (tm->cpu_uso >= 95) ? 1 : 0;
+    tm->nv_gpu  = (!isnan(tm->gpu_temp) && tm->gpu_temp >= 86) ? 3 : (!isnan(tm->gpu_temp) && tm->gpu_temp >= 80) ? 2 : 0;
+    tm->nv_vram = vram_pct >= 94 ? 3 : vram_pct >= 88 ? 2 : vram_pct >= 85 ? 1 : 0;
+    tm->nv_ram  = ram_pct >= 94 ? 3 : ram_pct >= 88 ? 2 : ram_pct >= 82 ? 1 : 0;
+    tm->nv_pot  = 0;
+
+    tm->nalerts = 0;
+    tm->worst_nv = 0;
+    if (tm->nv_cpu >= 2 && tm->nalerts < MAX_ALERTS) {
+        snprintf(tm->alerts[tm->nalerts].text, 96, "CPU %.0f°C", tm->cpu_temp);
+        tm->alerts[tm->nalerts++].nv = tm->nv_cpu;
+        if (tm->nv_cpu > tm->worst_nv) tm->worst_nv = tm->nv_cpu;
+    }
+    if (tm->nv_gpu >= 2 && tm->nalerts < MAX_ALERTS) {
+        snprintf(tm->alerts[tm->nalerts].text, 96, "GPU %.0f°C", tm->gpu_temp);
+        tm->alerts[tm->nalerts++].nv = tm->nv_gpu;
+        if (tm->nv_gpu > tm->worst_nv) tm->worst_nv = tm->nv_gpu;
+    }
+    if (tm->nv_vram >= 2 && tm->nalerts < MAX_ALERTS) {
+        snprintf(tm->alerts[tm->nalerts].text, 96, "VRAM %.0f%%", vram_pct);
+        tm->alerts[tm->nalerts++].nv = tm->nv_vram;
+        if (tm->nv_vram > tm->worst_nv) tm->worst_nv = tm->nv_vram;
+    }
+    if (tm->nv_net >= 2 && tm->nalerts < MAX_ALERTS) {
+        snprintf(tm->alerts[tm->nalerts].text, 96, tm->net_ping < 0 ? "Internet offline" : "High ping %.0f ms", tm->net_ping);
+        tm->alerts[tm->nalerts++].nv = tm->nv_net;
+        if (tm->nv_net > tm->worst_nv) tm->worst_nv = tm->nv_net;
+    }
+
+    /* Append to chronological history ring (skip first sample before CPU deltas settle) */
+    if (tm->seq >= 2) {
+        HistRow hr;
+        hr.t        = tm->t;
+        hr.ram_gib  = tm->ram_used_kb / 1048576.0;
+        hr.vram_gib = tm->vram_mib / 1024.0;
+        hr.gpu_pct  = tm->gpu_uso;
+        hr.cpu_pct  = tm->cpu_uso;
+        hr.ping_ms  = tm->net_ping;
+        hr.rx_mbit  = tm->net_rx_mbit;
+        hr.tx_mbit  = tm->net_tx_mbit;
+        hr.cpu_temp = tm->cpu_temp;
+        hr.gpu_temp = tm->gpu_temp;
+        hr.gw_ms    = tm->net_gw;
+        hr.fps      = tm->has_fps ? tm->fps : NAN;
+        hr.ft_max   = tm->has_fps ? tm->ft_max_ms : NAN;
+        hr.ft_avg   = tm->has_fps ? tm->ft_ms : NAN;
+        hr.cpu_w    = tm->pot_cpu;
+        hr.gpu_w    = tm->pot_gpu;
+        hr.tot_w    = tm->pot_tot;
+        if (tm->nhist >= MAX_HIST) {
+            memmove(tm->hist, tm->hist + 1, (MAX_HIST - 1) * sizeof(HistRow));
+            tm->hist[MAX_HIST - 1] = hr;
+        } else {
+            tm->hist[tm->nhist++] = hr;
+        }
+    }
+}
+
+/* ---------------- Synthetic Demo Telemetry (for --demo / --gaming previews) ---------------- */
+
+void data_fill_demo(Telemetry *tm, bool gaming) {
+    memset(tm, 0, sizeof(*tm));
+    tm->connected = true;
+    tm->has_data = true;
+    tm->passo = 2.0;
+    tm->t = (double)time(NULL);
+    tm->self_mib = 7.4;
+    tm->draw_ms = 0.6;
+
+    snprintf(tm->cpu_name, sizeof(tm->cpu_name), "Ryzen 7 9800X3D");
+    tm->cpu_uso = gaming ? 54.0 : 34.0;
+    tm->cpu_temp = gaming ? 68.0 : 53.0;
+    tm->cpu_ghz = 5.22;
+    tm->cpu_load = gaming ? 4.2 : 1.3;
+    tm->cpu_psi = 0.2;
+    tm->cpu_w = gaming ? 94.0 : 48.0;
+    tm->ncores = 16;
+    const double c_idle[16] = {42,28,36,24,52,31,60,26,38,22,44,30,18,25,19,14};
+    const double c_game[16] = {78,64,86,52,72,60,92,58,66,48,54,44,36,38,28,22};
+    for (int i = 0; i < 16; i++) tm->cores[i] = gaming ? c_game[i] : c_idle[i];
+
+    tm->gpu_ok = true;
+    snprintf(tm->gpu_name, sizeof(tm->gpu_name), "RTX 3060 Ti");
+    tm->gpu_uso = gaming ? 97.0 : 42.0;
+    tm->gpu_temp = gaming ? 71.0 : 52.0;
+    tm->gpu_w = gaming ? 196.0 : 92.0;
+    tm->gpu_w_max = 200.0;
+    tm->vram_mib = gaming ? 6480.0 : 2460.0;
+    tm->vram_tot_mib = 8192.0;
+    tm->gpu_fan_pct = gaming ? 68 : 42;
+    tm->gpu_rpm = gaming ? 2140 : 1380;
+    tm->gpu_mhz = gaming ? 1965 : 1680;
+    tm->gpu_enc = gaming ? 18 : 4;
+    tm->pcie_gen = 4; tm->pcie_w = 16;
+    tm->fr_pwr = gaming ? 84 : 0;
+
+    tm->ram_tot_kb = 31900000.0;
+    tm->ram_used_kb = gaming ? 19500000.0 : 11900000.0;
+    tm->ram_disp_kb = tm->ram_tot_kb - tm->ram_used_kb;
+    tm->ram_cache_kb = 9650000.0;
+    tm->ram_swap_kb = 0.0;
+    tm->ram_psi = 0.0;
+
+    snprintf(tm->net_iface, sizeof(tm->net_iface), "enp7s0");
+    snprintf(tm->net_ip, sizeof(tm->net_ip), "192.168.1.20");
+    tm->net_ping = 12.0; tm->net_gw = 0.4; tm->net_loss = 0.0; tm->net_jit = 0.8;
+    tm->net_rx_mbit = 18.4; tm->net_tx_mbit = 2.6;
+    tm->net_today_rx = 14.2e9; tm->net_today_tx = 2.0e9;
+
+    tm->has_power = true;
+    tm->pot_cpu = tm->cpu_w; tm->pot_gpu = tm->gpu_w; tm->pot_tot = tm->cpu_w + tm->gpu_w;
+    tm->pot_normal = 104.0; tm->pot_idle = 68.0; tm->pot_game = 285.0;
+    tm->pot_peak24 = 316.0; tm->pot_today_wh = 1640.0;
+
+    if (gaming) {
+        tm->game_active = true;
+        snprintf(tm->game_name, sizeof(tm->game_name), "Counter-Strike 2");
+        tm->game_dur = 3420; tm->has_fps = true;
+        tm->fps = 218; tm->ft_ms = 4.6; tm->ft_max_ms = 8.4; tm->fps_avg = 211; tm->fps_low = 148;
+        snprintf(tm->garg_type, sizeof(tm->garg_type), "gpu");
+    }
+
+    const struct { const char *l; double c, lim, m; } tlist[] = {
+        {"CPU", tm->cpu_temp, 90, 76}, {"GPU", tm->gpu_temp, 85, 73},
+        {"NVMe /", 41, 75, 46}, {"Board", 37, 75, 41}, {"DDR5", 39, 65, 43}
+    };
+    tm->ntemps = 5;
+    for (int i = 0; i < 5; i++) {
+        snprintf(tm->temps[i].label, 48, "%s", tlist[i].l);
+        tm->temps[i].c = tlist[i].c; tm->temps[i].lim = tlist[i].lim;
+        tm->temps[i].max24 = tlist[i].m; tm->temps[i].has_max24 = true;
+    }
+
+    tm->nfans = 3;
+    snprintf(tm->fans[0].label, 48, "GPU Fan"); tm->fans[0].rpm = tm->gpu_rpm; tm->fans[0].pct = tm->gpu_fan_pct;
+    snprintf(tm->fans[1].label, 48, "Fan 1");   tm->fans[1].rpm = 1525; tm->fans[1].pct = 62;
+    snprintf(tm->fans[2].label, 48, "Fan 2");   tm->fans[2].rpm = 1490; tm->fans[2].pct = 60;
+
+    tm->ndisks = 3;
+    snprintf(tm->disks[0].name, 48, "System /");      tm->disks[0].total_b = 233e9; tm->disks[0].free_b = 55.3e9; tm->disks[0].used_pct = 76; tm->disks[0].smart_pct = 99; tm->disks[0].temp_c = 41; tm->disks[0].read_mbs = 12.4; tm->disks[0].write_mbs = 4.2; tm->disks[0].busy_pct = 6;
+    snprintf(tm->disks[1].name, 48, "Samsung980Pro"); tm->disks[1].total_b = 916e9; tm->disks[1].free_b = 220e9;  tm->disks[1].used_pct = 76; tm->disks[1].smart_pct = 76; tm->disks[1].temp_c = 38; tm->disks[1].read_mbs = 1.2;  tm->disks[1].write_mbs = 0.4; tm->disks[1].busy_pct = 1;
+    snprintf(tm->disks[2].name, 48, "SSDKingston");   tm->disks[2].total_b = 879e9; tm->disks[2].free_b = 167e9;  tm->disks[2].used_pct = 81; tm->disks[2].smart_pct = 94; tm->disks[2].temp_c = 36; tm->disks[2].read_mbs = 0.0;  tm->disks[2].write_mbs = 0.0; tm->disks[2].busy_pct = 0;
+
+    tm->nprog_ram = 5;
+    const char *rn[5] = {"Counter-Strike 2","Steam","Vesktop","OBS","Plasma"};
+    const double rv[5] = {6500000,1450000,700000,550000,300000};
+    for (int i = 0; i < 5; i++) { snprintf(tm->prog_ram[i].name, 40, "%s", rn[i]); tm->prog_ram[i].val = rv[i]; }
+    tm->nprog_cpu = 5;
+    const char *cn[5] = {"Counter-Strike 2","OBS","Vesktop","KWin","PC Panel"};
+    const double cv[5] = {31.4,7.8,2.1,1.4,0.08};
+    for (int i = 0; i < 5; i++) { snprintf(tm->prog_cpu[i].name, 40, "%s", cn[i]); tm->prog_cpu[i].val = cv[i]; }
+    tm->nprog_vram = 4;
+    const char *vn[4] = {"Counter-Strike 2","OBS","KWin","Steam"};
+    const double vv[4] = {4720,840,320,210};
+    for (int i = 0; i < 4; i++) { snprintf(tm->prog_vram[i].name, 40, "%s", vn[i]); tm->prog_vram[i].val = vv[i]; }
+
+    tm->uptime = 22400;
+    snprintf(tm->kernel, sizeof(tm->kernel), "7.3.6-arch1-2");
+    snprintf(tm->driver, sizeof(tm->driver), "620.73.04");
+
+    tm->nhist = 180;
+    for (int i = 0; i < tm->nhist; i++) {
+        double p = i / (double)(tm->nhist - 1);
+        HistRow *r = &tm->hist[i];
+        r->t = tm->t - (1.0 - p) * 600.0;
+        double w1 = sin(p * 14.0), w2 = cos(p * 23.0);
+        r->cpu_pct  = fmax(6, fmin(98, (gaming ? 58 : 34) + w1 * 18 + w2 * 10));
+        r->cpu_temp = (gaming ? 67 : 51) + w1 * 6 + w2 * 3;
+        r->gpu_pct  = fmax(12, fmin(99, (gaming ? 90 : 46) + cos(p * 11.0) * 14 + sin(p * 19.0) * 8));
+        r->gpu_temp = (gaming ? 70 : 52) + cos(p * 11.0) * 5;
+        r->cpu_w    = (gaming ? 95 : 50) + w1 * 18;
+        r->gpu_w    = (gaming ? 185 : 108) + cos(p * 11.0) * 32;
+        r->tot_w    = r->cpu_w + r->gpu_w;
+        r->ping_ms  = 11.5 + fabs(w2) * 3.5 + (i % 37 == 0 ? 14.0 : 0.0);
+        r->gw_ms    = 0.4 + fabs(w1) * 0.25;
+        r->rx_mbit  = fmax(0.4, 8.0 + sin(p * 17.0) * 7.5 + cos(p * 7.0) * 3.0);
+        r->tx_mbit  = fmax(0.2, 2.2 + cos(p * 13.0) * 1.4);
+        r->fps      = gaming ? (212 + w1 * 24 - (i % 29 == 0 ? 48 : 0)) : NAN;
+        r->ft_max   = gaming ? (8.2 + fabs(w2) * 2.1 + (i % 29 == 0 ? 8.5 : 0)) : NAN;
+        r->ft_avg   = gaming ? (1000.0 / fmax(60.0, r->fps)) : NAN;
+    }
+}

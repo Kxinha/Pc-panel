@@ -1,0 +1,224 @@
+#ifndef PC_PANEL_DATA_H
+#define PC_PANEL_DATA_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define MAX_HIST 360
+#define MAX_CORES 64
+#define MAX_TEMPS 16
+#define MAX_FANS 12
+#define MAX_DISKS 10
+#define MAX_PROGS 8
+#define MAX_ALERTS 8
+
+typedef struct {
+    double t;
+    double ram_gib;
+    double vram_gib;
+    double gpu_pct;
+    double cpu_pct;
+    double ping_ms;   /* <0 means lost, NaN means missing */
+    double rx_mbit;
+    double tx_mbit;
+    double cpu_temp;
+    double gpu_temp;
+    double gw_ms;
+    double fps;
+    double ft_max;
+    double ft_avg;
+    double cpu_w;
+    double gpu_w;
+    double tot_w;
+} HistRow;
+
+typedef struct {
+    char label[48];
+    double c;
+    double lim;
+    double max24;
+    bool has_max24;
+    int nv; /* 0=ok, 1=warn, 2=high, 3=crit */
+} TempItem;
+
+typedef struct {
+    char label[48];
+    int rpm;
+    int pct; /* -1 if unknown */
+    int nv;
+} FanItem;
+
+typedef struct {
+    char name[48];
+    double free_b;
+    double total_b;
+    double used_pct;
+    int smart_pct; /* -1 if none */
+    bool smart_prob;
+    double temp_c; /* <=0 if none */
+    double read_mbs;
+    double write_mbs;
+    double busy_pct;
+    double years; /* <=0 if none */
+    int nv;
+} DiskItem;
+
+typedef struct {
+    char name[40];
+    int count;
+    double val; /* KiB for RAM, MiB for VRAM, % total CPU for CPU */
+} ProgItem;
+
+typedef struct {
+    char text[96];
+    int nv;
+} AlertItem;
+
+typedef struct {
+    bool connected;
+    bool has_data;
+    char inst[32];
+    int seq;
+    double passo;
+    double t;
+
+    /* Self footprint */
+    double self_mib;
+    double draw_ms;
+
+    /* CPU */
+    char cpu_name[64];
+    double cpu_uso;
+    double cpu_temp;
+    double cpu_ghz;
+    double cpu_load;
+    double cpu_psi;
+    double cpu_w;
+    int ncores;
+    double cores[MAX_CORES];
+    int nv_cpu;
+
+    /* GPU */
+    bool gpu_ok;
+    bool gpu_absent;
+    bool gpu_shared;
+    char gpu_name[64];
+    double gpu_uso;
+    double gpu_temp;
+    double gpu_w;
+    double gpu_w_max;
+    double vram_mib;
+    double vram_tot_mib;
+    int gpu_fan_pct;
+    int gpu_rpm;
+    int gpu_mhz;
+    int gpu_mhz_mem;
+    int gpu_enc;
+    int pcie_gen;
+    int pcie_w;
+    int pcie_max_gen;
+    int pcie_max_w;
+    int fr_temp;
+    int fr_hw;
+    int fr_pwr;
+    int nv_gpu;
+    int nv_vram;
+
+    /* RAM */
+    double ram_tot_kb;
+    double ram_used_kb;
+    double ram_disp_kb;
+    double ram_cache_kb;
+    double ram_swap_kb;
+    double ram_swap_mibs;
+    double ram_psi;
+    int nv_ram;
+
+    /* Network */
+    char net_iface[32];
+    char net_ip[48];
+    char net_target[48];
+    char net_diag[24];
+    double net_ping;
+    double net_gw;
+    double net_loss;
+    double net_jit;
+    double net_rx_mbit;
+    double net_tx_mbit;
+    int net_link;
+    double net_today_rx;
+    double net_today_tx;
+    int nv_net;
+
+    /* Power */
+    bool has_power;
+    double pot_cpu;
+    double pot_gpu;
+    double pot_tot;
+    double pot_normal;
+    double pot_idle;
+    double pot_game;
+    double pot_peak24;
+    double pot_today_peak;
+    double pot_today_wh;
+    int nv_pot;
+
+    /* Game */
+    bool game_active;
+    char game_name[64];
+    double game_dur;
+    double game_ram_kb;
+    double game_vram_mib;
+    bool has_fps;
+    double fps;
+    double ft_ms;
+    double ft_max_ms;
+    double fps_avg;
+    double fps_low;
+    char garg_type[24];
+    char garg_thread[32];
+    int garg_pct;
+
+    /* Lists */
+    int ntemps;
+    TempItem temps[MAX_TEMPS];
+    int nfans;
+    FanItem fans[MAX_FANS];
+    int ndisks;
+    DiskItem disks[MAX_DISKS];
+    int nprog_ram, nprog_cpu, nprog_vram;
+    ProgItem prog_ram[MAX_PROGS];
+    ProgItem prog_cpu[MAX_PROGS];
+    ProgItem prog_vram[MAX_PROGS];
+
+    /* System Health */
+    double uptime;
+    char kernel[48];
+    char driver[32];
+    int kerr;
+    int crashes;
+    bool reboot;
+    int npac;
+    int flatpak;
+    int failed_svc;
+    bool upd_checked;
+    double daemon_cpu;
+    int daemon_mib;
+
+    /* Alerts */
+    int nalerts;
+    int worst_nv;
+    AlertItem alerts[MAX_ALERTS];
+
+    /* History ring (chronological) */
+    int nhist;
+    HistRow hist[MAX_HIST];
+} Telemetry;
+
+void data_init(Telemetry *tm, bool enable_nvml);
+void data_shutdown(void);
+void data_sample(Telemetry *tm);
+void data_fill_demo(Telemetry *tm, bool gaming);
+void data_update_self_rss(Telemetry *tm);
+
+#endif
