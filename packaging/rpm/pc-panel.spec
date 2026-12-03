@@ -14,7 +14,7 @@ BuildRequires:  wayland-devel
 BuildRequires:  freetype-devel
 BuildRequires:  libxkbcommon-devel
 Requires:       systemd-libs
-Requires:       wayland
+Requires:       libwayland-client
 Requires:       freetype
 Requires:       libxkbcommon
 
