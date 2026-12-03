@@ -1,10 +1,10 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.7.0
+Version:        0.8.0
 Release:        1
 Summary:        Local web dashboard to monitor and control a Linux PC, with a tray icon
 License:        MIT
-URL:            https://github.com/gabrielmf1998/Pc-panel
+URL:            https://github.com/Kxinha/Pc-panel
 Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  gcc
@@ -55,6 +55,9 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_unitdir}/pc-panel-fans.service
 
 %changelog
+* Thu Dec 03 2026 PC Panel contributors - 0.8.0-1
+- Complete 1080p UI overhaul: Command Deck, Wide Focus & Instrument HUD layouts, 8 themes, DPR canvas charts, seamless upgrade
+
 * Wed Nov 18 2026 PC Panel contributors - 0.7.0-1
 - Power card and view: processor and graphics card watts, normal values, peaks, energy per day, cost, power alert
 

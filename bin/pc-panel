@@ -37,8 +37,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSAO = "0.7.0"
-REPO = "gabrielmf1998/Pc-panel"         # owner/repository on GitHub, used only to look for a new version
+VERSAO = "0.8.0"
+REPO = "Kxinha/Pc-panel"         # owner/repository on GitHub, used only to look for a new version
 PASTA_CFG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "pc-panel")
 
 
@@ -69,8 +69,9 @@ ARQ_FANS = "/var/lib/pc-panel/fans.json"
 ARQ_FANS_ESTADO = "/run/pc-panel-fans.json"
 AJUDANTES_FANS = ("/usr/lib/pc-panel/pc-panel-fans", "/usr/local/lib/pc-panel/pc-panel-fans")
 CARTOES = ("ram", "vram", "gpu", "cpu", "rede", "prog", "temp", "disc", "saude", "jogo", "live", "pz", "sis", "eventos", "bat", "pot")
-TEMAS = ("escuro", "preto", "noite", "claro", "contraste")
-CORES = ("azul", "agua", "violeta", "magenta")
+TEMAS = ("escuro", "preto", "noite", "grafite", "terminal", "nord", "claro", "contraste")
+CORES = ("azul", "agua", "violeta", "magenta", "ambar", "esmeralda")
+FORMATOS = ("painel", "foco", "hud")
 PERFIS = ("tudo", "jogo", "live", "hardware", "proprio")
 NIVEIS = ("bom", "aviso", "serio", "critico")
 # degrees at which a reading becomes warning, high and critical
@@ -370,7 +371,7 @@ def moeda_local():
 
 
 def cfg_padrao():
-    return {"idioma": "pt" if os.environ.get("LANG", "").startswith("pt") else "en", "tema": "escuro", "cor": "azul", "fonte": 1, "passo": 2, "perfil": "tudo",
+    return {"idioma": "pt" if os.environ.get("LANG", "").startswith("pt") else "en", "tema": "escuro", "cor": "azul", "formato": "painel", "fonte": 1, "passo": 2, "perfil": "tudo",
             "cartoes": {c: True for c in CARTOES}, "encaixe": True, "ping_alvo": "1.1.1.1",
             "avisar": {"desktop": False, "som": False, "nivel": "serio"},
             # keep measuring with the page closed so the tray icon and notifications can warn
@@ -402,7 +403,7 @@ def limpar_cfg(d, base):
     nova = copia(base)
     if not isinstance(d, dict):
         return nova, None
-    for chave, validos in (("idioma", ("pt", "en")), ("tema", TEMAS), ("cor", CORES), ("fonte", (1, 1.15, 1.3)),
+    for chave, validos in (("idioma", ("pt", "en")), ("tema", TEMAS), ("cor", CORES), ("formato", FORMATOS), ("fonte", (1, 1.15, 1.3)),
                            ("passo", (1, 2, 5)), ("perfil", PERFIS)):
         if not isinstance(d.get(chave), bool) and d.get(chave) in validos:
             nova[chave] = d[chave]
@@ -3872,9 +3873,13 @@ class Pedido(BaseHTTPRequestHandler):
                 with novo:
                     novo.wait(3.0)      # it was sleeping or slow, wait for a fresh sample
             with trava:
-                faltam = seq - desde if desde else len(hist)
-                corpo = {"i": INSTANCIA, "seq": seq, "passo": passo, "agora": estado,
-                         "hist": list(hist)[-faltam:] if faltam > 0 else []}
+                if (desde and desde == seq and qs.get("rede") != ["1"]
+                        and estado.get("cfg") == cfg_seq[0] and estado.get("ev") == ev_seq[0]):
+                    corpo = {"i": INSTANCIA, "seq": seq, "passo": passo, "igual": True}
+                else:
+                    faltam = seq - desde if desde else len(hist)
+                    corpo = {"i": INSTANCIA, "seq": seq, "passo": passo, "agora": estado,
+                             "hist": list(hist)[-faltam:] if faltam > 0 else []}
             self.json(corpo)
         elif u.path == "/config":
             self.json(info_geral())

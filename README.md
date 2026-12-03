@@ -7,6 +7,21 @@ changes its port and turns yellow, orange or red when something needs attention.
 
 The interface is available in English and Portuguese.
 
+## 1080p Layouts and Views
+
+Built for a dedicated **1920 × 1080** PC display with a single compact top command bar, full-screen toggle (`F`), and instant live theme/format switching:
+
+| View / Format | What it shows |
+|---|---|
+| **Monitor — Command Deck** | Full 1080p telemetry in one screen with zero scrolling: CPU (with per-core bars), GPU, VRAM, RAM, Network (internet + router ping & traffic), Power, top Processes, Thermals & Fans, Storage/SMART, System Health, and Events + 24 h strip. When a game launches, a live FPS/frametime/bottleneck ribbon promotes automatically to the top. |
+| **Monitor — Wide Focus** | Oversized tabular readouts and wider high-detail charts for gaming or viewing across the room. |
+| **Monitor — Instrument HUD** | Precision 240° radial arc gauges paired with structured metrics and live sparklines. |
+| **Performance** | Deep dive on CPU, GPU, game FPS/frametime, memory, power/battery, and full-width process columns. |
+| **System** | Expanded Network and Storage panels, Thermals & Fans, System Health, Events, and optional modules. |
+| **Classic** | Auto-fitting card grid for custom or specialist profiles. |
+
+Includes 8 calibrated themes (**Obsidian**, **OLED Pitch**, **Cobalt**, **Carbon Amber**, **Phosphor**, **Arctic Slate**, **Daylight**, **High Contrast**) and 6 accent colors, switchable live from the top bar or Settings. Keyboard shortcuts: `1`–`4` switch views, `F` toggles fullscreen. Existing custom profiles open in **Classic** on first visit and preserve all settings, thresholds, fan curves, and history on upgrade.
+
 ## What it shows
 
 - RAM, swap, cache and memory pressure
@@ -207,17 +222,17 @@ rewritten at most every 30 seconds and only when they changed. It can be turned 
 Quick, for one user, no root needed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Pc-panel/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
 ```
 
 Add fan control (asks for the administrator password):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Pc-panel/main/install.sh | sh -s -- --fans
+curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh -s -- --fans
 ```
 
-Other ways, from the [releases page](https://github.com/gabrielmf1998/Pc-panel/releases)
-(also mirrored on [GitLab](https://gitlab.com/gabriel17166/pc-panel/-/releases)):
+Other ways, from the [releases page](https://github.com/Kxinha/Pc-panel/releases)
+(also mirrored on [GitLab](https://gitlab.com/kxinha/pc-panel/-/releases)):
 
 | System | How |
 |---|---|
@@ -227,7 +242,7 @@ Other ways, from the [releases page](https://github.com/gabrielmf1998/Pc-panel/r
 
 After a package install, open **PC Panel** from the application menu once and tick **Start with system** in the tray menu.
 
-Remove a quick install with `curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Pc-panel/main/install.sh | sh -s -- --uninstall`.
+Remove a quick install with `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh -s -- --uninstall`.
 
 ## Requirements and supported hardware
 

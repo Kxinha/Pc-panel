@@ -1,3 +1,11 @@
+## 0.8.0: Complete 1080p telemetry overhaul
+
+- **Purpose-built 1080p Command Bar & Layouts.** Replaced the legacy layout with a single 46 px command bar (views `1`–`4`, instant layout format switch, live theme & accent picker, direct buttons for Network, Power, Fans, Sensors, History and Settings, plus Fullscreen toggle `F`).
+- **Three distinct 1080p Monitor formats:** **Command Deck** (full-system telemetry on one 1920 × 1080 screen with zero scrolling, plus automatic top Game FPS/Frametime/Bottleneck ribbon), **Wide Focus** (oversized numbers and wide charts for gaming/distance reading), and **Instrument HUD** (240° radial arc gauges paired with live sparklines).
+- **8 redesigned themes & 6 accents.** Upgraded Obsidian, OLED Pitch, Cobalt, Daylight and High Contrast, and added Carbon Amber, Phosphor, and Arctic Slate — switchable live from the top bar. Subsystem meters now match each card's channel color and shift cleanly to alert colors only when thresholds trigger.
+- **Lighter and faster rendering.** Rewrote all live charts and the 24 h timeline onto DPR-scaled `<canvas>` with zero-redraw hover crosshairs, cached `Intl` formatters, eliminated continuous CSS bar animations, and added duplicate-sample skipping on `/dados`.
+- **Seamless upgrade from 0.7.0.** Existing settings, themes, custom profiles, thresholds, fan curves, port, 24 h history, energy stats, game sessions, and black box records carry over unchanged via Settings -> Check for updates -> Update now (or AppImage / Arch / RPM packages).
+
 ## 0.7.0: Power
 
 - **Power card.** What the processor and the graphics card draw now, the **normal value of this PC**
@@ -272,5 +280,5 @@ Already installed? Settings, "Check for a new version", then "Update now".
 Quick install for one user, no root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Pc-panel/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
 ```
