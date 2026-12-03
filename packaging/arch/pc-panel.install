@@ -1,12 +1,11 @@
 post_install() {
     echo ">>> Open PC Panel from the application menu (or run pc-panel-tray)."
-    echo ">>> The monitor icon in the tray starts the dashboard at http://127.0.0.1:47822"
-    echo ">>> and has: Change port, Start with system, Quit."
-    echo ">>> Optional fan control:  sudo /usr/lib/pc-panel/pc-panel-fans --allow \$USER"
-    echo ">>>                        sudo systemctl enable --now pc-panel-fans.path && sudo systemctl enable pc-panel-fans.service"
+    echo ">>> Click the tray icon to open or close the monitor window."
 }
 post_upgrade() {
-    echo ">>> A running PC Panel tray icon reloads itself and the dashboard."
+    echo ">>> 0.9.0 replaces the web dashboard with a native window. The old fan helper is gone:"
+    echo ">>> after a reboot the fans follow the BIOS settings. Restart pc-panel-tray to load the new version."
+    systemctl disable --now pc-panel-fans.path pc-panel-fans.service 2>/dev/null || true
 }
 pre_remove() {
     systemctl disable --now pc-panel-fans.path pc-panel-fans.service 2>/dev/null || true

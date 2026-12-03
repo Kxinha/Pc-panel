@@ -1,17 +1,14 @@
 # Maintainer: PC Panel contributors
 pkgname=pc-panel
-pkgver=0.8.0
+pkgver=0.9.0
 pkgrel=1
-pkgdesc="Local web dashboard to monitor and control a Linux PC (RAM, VRAM, CPU, network, disks, fans), with a tray icon"
+pkgdesc="100% pure C 2D Wayland hardware monitor (0 GPU, 0 Python, 0 browser, 0 Cairo/Pango), with tray icon"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Kxinha/Pc-panel"
 license=('MIT')
-depends=('python>=3.12' 'systemd' 'systemd-libs' 'glibc')
-optdepends=('nvidia-utils: NVIDIA graphics card readings and fan control'
-            'fakeroot: check for pending system updates'
-            'flatpak: count pending Flatpak updates'
-            'kdialog: port dialog of the tray icon on KDE'
-            'zenity: port dialog of the tray icon')
+depends=('systemd-libs' 'glibc' 'wayland' 'libxkbcommon' 'freetype2')
+makedepends=('pkgconf')
+optdepends=('nvidia-utils: NVIDIA graphics card readings via NVML')
 install=pc-panel.install
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")

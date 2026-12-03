@@ -9,3 +9,4 @@ __pycache__/
 src/
 *.tar.gz
 *.tmp
+bin/pc-panel-monitor

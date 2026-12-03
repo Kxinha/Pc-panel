@@ -1,16 +1,16 @@
 #!/usr/bin/python3 -I
-# pc-panel: a local web dashboard to monitor and control a Linux PC.
-# It measures RAM, graphics card, processor, network, disks, system health and what
-# is running, and shows it on a local page:   http://127.0.0.1:47822
+# pc-panel: local hardware telemetry service for PC Panel (pure C 2D Wayland monitor).
+# It measures RAM, VRAM, graphics card, processor, network, disks, power, system health
+# and what is running, and serves local JSON telemetry on 127.0.0.1:47822 for pc-panel-monitor.
 # It only reads the system. What it writes: its own settings (~/.config/pc-panel),
 # the black box, 24 h history and SSD error counts (~/.local/state/pc-panel), game
 # sessions (~/.local/share/pc-panel/sessoes.jsonl), the CSV log when enabled in Settings,
 # the tray files in $XDG_RUNTIME_DIR/pc-panel, and the fan command file
 # (/var/lib/pc-panel/fans.json, applied by the root helper pc-panel-fans).
-# With the page closed and nothing asking for samples (logging, graphics card
+# With the monitor closed and nothing asking for samples (logging, graphics card
 # curve, fixed fan speed) the service sleeps and costs nothing.
-# The tray icon (pc-panel-tray) starts and stops this service and sets the port.
-# MIT license. Identifiers are still in Portuguese; the interface has English and Portuguese.
+# The tray icon (pc-panel-tray) opens/closes the native monitor, starts/stops this service
+# and sets the port. MIT license.
 import bisect
 import collections
 import csv
@@ -37,7 +37,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSAO = "0.8.0"
+VERSAO = "0.9.0"
 REPO = "Kxinha/Pc-panel"         # owner/repository on GitHub, used only to look for a new version
 PASTA_CFG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "pc-panel")
 
@@ -64,7 +64,6 @@ PAGINA_KB = os.sysconf("SC_PAGE_SIZE") // 1024
 AQUI = os.path.dirname(os.path.realpath(__file__))
 ARQ_CFG = PASTA_CFG + "/config.json"
 ARQ_UPD = PASTA_CFG + "/atualizacoes.json"
-ARQ_PAGINA = os.path.join(AQUI, "..", "share", "pc-panel", "page.html")
 ARQ_FANS = "/var/lib/pc-panel/fans.json"
 ARQ_FANS_ESTADO = "/run/pc-panel-fans.json"
 AJUDANTES_FANS = ("/usr/lib/pc-panel/pc-panel-fans", "/usr/local/lib/pc-panel/pc-panel-fans")
@@ -3818,20 +3817,7 @@ def laco_live():
             cochilar(5)
 
 
-# ---------------------------------------------------------------- web server
-
-pagina_cache = {"m": None, "b": b""}
-
-
-def pagina():
-    try:
-        m = os.path.getmtime(ARQ_PAGINA)
-        if m != pagina_cache["m"]:
-            with open(ARQ_PAGINA, "rb") as f:
-                pagina_cache.update(m=m, b=f.read())
-        return pagina_cache["b"]
-    except OSError:
-        return ("<h1>pc-panel</h1><p>Missing file %s</p>" % os.path.realpath(ARQ_PAGINA)).encode()
+# ---------------------------------------------------------------- local telemetry API
 
 
 def info_geral():
@@ -3916,16 +3902,8 @@ class Pedido(BaseHTTPRequestHandler):
                     self.responder(f.read(), "text/csv; charset=utf-8", nome)
             except OSError:
                 self.send_error(404)
-        elif u.path in ("/", "/index.html"):
-            corpo = pagina()
-            etag = '"%x-%x"' % (hash(pagina_cache["m"]) & 0xFFFFFFFF, len(corpo))
-            if self.headers.get("If-None-Match") == etag:
-                self.send_response(304)         # the browser already has this page
-                self.send_header("ETag", etag)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self.responder(corpo, "text/html; charset=utf-8", etag=etag)
+        elif u.path == "/":
+            self.json({"name": "pc-panel", "version": VERSAO, "ui": "native-c-wayland"})
         else:
             self.send_error(404)
 

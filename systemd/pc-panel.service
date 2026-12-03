@@ -2,7 +2,7 @@
 # give up after 10 failures in 2 minutes (for example the port is taken) instead of looping forever
 StartLimitIntervalSec=120
 StartLimitBurst=10
-Description=PC Panel, local web dashboard (port 47822 unless changed in the tray icon)
+Description=PC Panel, local hardware telemetry service for pc-panel-monitor
 
 [Service]
 ExecStart=@BIN@
