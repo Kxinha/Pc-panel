@@ -1,10 +1,10 @@
 # Maintainer: PC Panel contributors
 pkgname=pc-panel
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Local web dashboard to monitor and control a Linux PC (RAM, VRAM, CPU, network, disks, fans), with a tray icon"
 arch=('x86_64' 'aarch64')
-url="https://github.com/gabrielmf1998/Pc-panel"
+url="https://github.com/Kxinha/Pc-panel"
 license=('MIT')
 depends=('python>=3.12' 'systemd' 'systemd-libs' 'glibc')
 optdepends=('nvidia-utils: NVIDIA graphics card readings and fan control'

@@ -1,11 +1,11 @@
 #!/bin/sh
 # PC Panel installer for one user, no root needed for the dashboard and the tray icon.
-#   curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Pc-panel/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
 # Options:  --fans       also enable fan control (asks for the administrator password)
 #           --uninstall  remove everything this script installed
 #           --update     used by the self-updater: install over the current copy, keep every choice
 set -eu
-REPO="gabrielmf1998/Pc-panel"
+REPO="Kxinha/Pc-panel"
 PREFIX="$HOME/.local"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
 UNIT="$CONF/systemd/user/pc-panel.service"
@@ -71,11 +71,11 @@ fi
 
 # the tray icon: use the compiled one when it runs here, otherwise compile it
 TRAY=""
-if [ -x "$SRC/bin/pc-panel-tray" ] && "$SRC/bin/pc-panel-tray" --version >/dev/null 2>&1; then
+V="$(sed -n 's/^VERSAO = "\(.*\)"/\1/p' "$SRC/bin/pc-panel")"
+if [ -x "$SRC/bin/pc-panel-tray" ] && [ "$("$SRC/bin/pc-panel-tray" --version 2>/dev/null)" = "pc-panel-tray $V" ]; then
     TRAY="$SRC/bin/pc-panel-tray"
 elif command -v cc >/dev/null && [ -f /usr/include/systemd/sd-bus.h ]; then
     OUT="$(mktemp)"
-    V="$(sed -n 's/^VERSAO = "\(.*\)"/\1/p' "$SRC/bin/pc-panel")"
     if cc -O2 -DVERSION="\"$V\"" -o "$OUT" "$SRC/tray/pc-panel-tray.c" -lsystemd 2>/dev/null; then
         TRAY="$OUT"
     fi
