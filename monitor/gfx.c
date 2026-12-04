@@ -783,6 +783,12 @@ void gfx_fonts_init(void) {
         }
         bf->glyphs = calloc((size_t)ncp, sizeof(GlyphEntry));
         bf->alpha = malloc(total_bytes > 0 ? total_bytes : 1);
+        if (!bf->glyphs || !bf->alpha) {
+            free(bf->glyphs); free(bf->alpha);
+            bf->glyphs = NULL; bf->alpha = NULL;
+            bf->count = 0;          /* this size draws nothing instead of crashing */
+            continue;
+        }
         size_t off = 0;
         int out_n = 0;
         for (int i = 0; i < ncp; i++) {

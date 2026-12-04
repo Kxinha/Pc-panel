@@ -1,6 +1,6 @@
 # Maintainer: PC Panel contributors
 pkgname=pc-panel
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
 pkgdesc="100% pure C 2D Wayland hardware monitor (0 GPU, 0 Python, 0 browser, 0 Cairo/Pango), with tray icon"
 arch=('x86_64' 'aarch64')

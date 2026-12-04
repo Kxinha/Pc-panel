@@ -222,15 +222,15 @@ static void set_autostart(int on)
         if (sl) { *sl = 0; mkdir(dir, 0755); }
         snprintf(tmp, sizeof tmp, "%s.new", autostart_file);
         FILE *f = fopen(tmp, "w");
-        if (f && fprintf(f, "[Desktop Entry]\nType=Application\nName=PC Panel\n"
+        bool ok = false;
+        if (f) {
+            ok = fprintf(f, "[Desktop Entry]\nType=Application\nName=PC Panel\n"
                             "Comment=Pure C 2D hardware monitor tray icon\nExec=\"%s\"\nIcon=pc-panel\n"
-                            "Terminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n", exe) >= 0 &&
-            fclose(f) == 0) {
-            rename(tmp, autostart_file);
-        } else {
-            if (f) fclose(f);
-            unlink(tmp);
+                            "Terminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n", exe) >= 0;
+            ok = (fclose(f) == 0) && ok;   /* closed exactly once, whatever happened */
         }
+        if (ok) rename(tmp, autostart_file);
+        else unlink(tmp);
     } else {
         unlink(autostart_file);
     }

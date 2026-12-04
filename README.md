@@ -72,10 +72,10 @@ about 7 MiB, graphics card readings off), **Start with system** and **Quit**. Ch
 Measured on the development machine (Ryzen 7 9800X3D, RTX 3060 Ti), share of one processor core
 over 9 minutes, window open:
 
-| | 0.9.0 first build | 0.9.0 released |
+| | 0.9.0 first build | 0.9.2 |
 |---|---|---|
 | Processor | 0.30 to 0.60 % | **0.04 %** |
-| Wakeups per second | 6.4 | 1.8 |
+| Wakeups per second | 6.4 | 1.8 to 2.9 |
 | Memory | about 52 MiB | about 52 MiB |
 
 How it gets there:

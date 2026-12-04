@@ -1189,7 +1189,7 @@ static void sample_net(Telemetry *tm, double dt) {
             }
         }
         tm->net_loss = g_st.ping_n > 0 ? 100.0 * lost / g_st.ping_n : 0.0;
-        tm->net_jit = jit_n > 0 ? jit_sum / jit_n : NAN;
+        tm->net_jit = jit_n > 0 ? jit_sum / jit_n : (double)NAN;
     }
     tm->nv_net = (tm->net_ping < 0) ? 3 : (tm->net_loss >= 5 || tm->net_ping >= 150) ? 2 :
                  (tm->net_loss >= 1 || tm->net_ping >= 90) ? 1 : 0;
@@ -1502,9 +1502,9 @@ void data_sample(Telemetry *tm) {
         hr.cpu_temp = tm->cpu_temp;
         hr.gpu_temp = tm->gpu_temp;
         hr.gw_ms    = tm->net_gw;
-        hr.fps      = tm->has_fps ? tm->fps : NAN;
-        hr.ft_max   = tm->has_fps ? tm->ft_max_ms : NAN;
-        hr.ft_avg   = tm->has_fps ? tm->ft_ms : NAN;
+        hr.fps      = tm->has_fps ? tm->fps : (double)NAN;
+        hr.ft_max   = tm->has_fps ? tm->ft_max_ms : (double)NAN;
+        hr.ft_avg   = tm->has_fps ? tm->ft_ms : (double)NAN;
         hr.cpu_w    = tm->pot_cpu;
         hr.gpu_w    = tm->pot_gpu;
         hr.tot_w    = tm->pot_tot;
@@ -1637,8 +1637,8 @@ void data_fill_demo(Telemetry *tm, bool gaming) {
         r->gw_ms    = 0.4 + fabs(w1) * 0.25;
         r->rx_mbit  = fmax(0.4, 8.0 + sin(p * 17.0) * 7.5 + cos(p * 7.0) * 3.0);
         r->tx_mbit  = fmax(0.2, 2.2 + cos(p * 13.0) * 1.4);
-        r->fps      = gaming ? (212 + w1 * 24 - (i % 29 == 0 ? 48 : 0)) : NAN;
-        r->ft_max   = gaming ? (8.2 + fabs(w2) * 2.1 + (i % 29 == 0 ? 8.5 : 0)) : NAN;
-        r->ft_avg   = gaming ? (1000.0 / fmax(60.0, r->fps)) : NAN;
+        r->fps      = gaming ? (212 + w1 * 24 - (i % 29 == 0 ? 48 : 0)) : (double)NAN;
+        r->ft_max   = gaming ? (8.2 + fabs(w2) * 2.1 + (i % 29 == 0 ? 8.5 : 0)) : (double)NAN;
+        r->ft_avg   = gaming ? (1000.0 / fmax(60.0, r->fps)) : (double)NAN;
     }
 }
