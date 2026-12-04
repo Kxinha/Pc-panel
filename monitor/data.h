@@ -191,6 +191,13 @@ typedef struct {
     ProgItem prog_cpu[MAX_PROGS];
     ProgItem prog_vram[MAX_PROGS];
 
+    /* Wireless headset or other device battery (power_supply scope Device) */
+    bool hs_ok;
+    int hs_pct;
+    bool hs_charging;
+    char hs_name[32];
+    int nv_hs;
+
     /* System Health */
     double uptime;
     char kernel[48];
