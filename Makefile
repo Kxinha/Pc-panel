@@ -41,6 +41,7 @@ dist:
 bundle: bin/pc-panel-tray bin/pc-panel-monitor
 	rm -rf bundle-tmp && mkdir -p bundle-tmp
 	git archive --prefix=pc-panel-$(VERSION)/ HEAD | tar -x -C bundle-tmp
+	mkdir -p bundle-tmp/pc-panel-$(VERSION)/bin
 	cp bin/pc-panel-tray bin/pc-panel-monitor bundle-tmp/pc-panel-$(VERSION)/bin/
 	tar -C bundle-tmp -czf pc-panel-$(VERSION)-$(ARCH).tar.gz pc-panel-$(VERSION)
 	rm -rf bundle-tmp
