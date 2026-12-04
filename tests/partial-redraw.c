@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     slot[0] = malloc(cap * 4); slot[1] = malloc(cap * 4); full = malloc(cap * 4);
 
     int bad = 0, partial = 0, fulls = 0, skipped = 0, boxes = 0;
-    long px_redrawn = 0;
+    double share_redrawn = 0.0;   /* sum over partial steps of redrawn share of the window */
     for (int st = 0; st < steps; st++) {
         wobble(&tm, st);
         if (rnd() < 0.04) rs.theme = (rs.theme + 1) % NUM_THEMES;
@@ -97,7 +97,8 @@ int main(int argc, char **argv) {
         render_record(W, H, &tm, &rs, &now);
         GfxBox red[GFX_MAX_REG];
         int nred = valid[k] ? render_diff(&have[k], &now, red) : -1;
-        for (int i = 0; i < nred; i++) px_redrawn += (long)(red[i].x1 - red[i].x0) * (red[i].y1 - red[i].y0);
+        for (int i = 0; i < nred; i++)
+            share_redrawn += (double)(red[i].x1 - red[i].x0) * (red[i].y1 - red[i].y0) / ((double)W * H);
         int r = render_update(slot[k], W, H, &tm, &rs, valid[k] ? &have[k] : NULL, &now);
         if (r < 0) fulls++; else if (r == 0) skipped++; else { partial++; boxes += r; }
         have[k] = now;
@@ -117,6 +118,8 @@ int main(int argc, char **argv) {
     }
     printf("%d steps: %d full, %d partial (%d boxes, %.1f%% of pixels each on average), %d unchanged, %d mismatches\n",
            steps, fulls, partial, boxes,
-           partial ? 100.0 * px_redrawn / partial / (1600.0 * 900.0) : 0.0, skipped, bad);
+           partial ? 100.0 * share_redrawn / partial : 0.0, skipped, bad);
+    free(slot[0]); free(slot[1]); free(full);
+    gfx_fonts_free();
     return bad ? 1 : 0;
 }

@@ -1,3 +1,18 @@
+## 0.9.2: cleaner text, checked code
+
+- **Nothing cut off on a narrow window.** The graphics card fan shows its percentage when the
+  revolutions do not fit (they stay in Thermals), chart headers switch to a short `12 / 14 / 29ms`
+  form instead of ending in `...`, the processor and graphics card charts no longer write their
+  numbers over the `LOAD % / TEMP °C` legend at 1280 px, and `BOARD PWR` becomes `POWER` when the
+  column is tight.
+- **Checked code.** Built and run under AddressSanitizer and UndefinedBehaviorSanitizer (the pixel
+  test and a live window in a headless KWin), compiled with every extra warning on and with the
+  GCC static analyzer. Fixed what they found: the tray could close its autostart file twice when a
+  write failed, and the font atlas did not check a failed allocation.
+- **Old files removed.** The 0.8.0 Python service, its fan helper and its systemd units were still
+  in the repository though no package shipped them.
+- Same cost as 0.9.1: 0.04 % of one core with the window open, about 52 MiB of memory.
+
 ## 0.9.1: half screen layout, headset battery
 
 - **Half of a 1080p screen looks right now.** Below 1280 px of width the window switches to two

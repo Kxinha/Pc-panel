@@ -397,8 +397,16 @@ static void draw_scope_body(Gfx *g, const Palette *p, const Telemetry *tm,
 
     if (show_stats && p_cnt > 0) {
         char st[96];
-        snprintf(st, sizeof(st), "MIN %.0f  ·  AVG %.0f  ·  MAX %.0f%s",
-                 p_min, p_sum / p_cnt, p_max, unit ? unit : "");
+        const char *u = unit ? unit : "";
+        /* Dual axis charts (processor, graphics card) carry a "LOAD % / TEMP °C" legend on the left
+           of this line; keep the stats clear of it */
+        const double avail = pw - (r_max > r_min ? 145.0 : 0.0);
+        /* Longest form that fits; a narrow chart drops labels instead of cutting the numbers */
+        snprintf(st, sizeof(st), "MIN %.0f  ·  AVG %.0f  ·  MAX %.0f%s", p_min, p_sum / p_cnt, p_max, u);
+        if (gfx_text_width(F_MICRO_MONO, st) > avail)
+            snprintf(st, sizeof(st), "%.0f / %.0f / %.0f%s", p_min, p_sum / p_cnt, p_max, u);
+        if (gfx_text_width(F_MICRO_MONO, st) > avail)
+            snprintf(st, sizeof(st), "MAX %.0f%s", p_max, u);
         text_r(g, F_MICRO_MONO, p->muted, 0.9, px0, y + 1, pw, 2, st);
     }
 
@@ -734,7 +742,9 @@ static void draw_gpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
 
     double ky = top_y + (focus ? 72 : 60);
     double colw = sw / 3.0;
-    draw_kv(g, p, sx, ky, colw - 6, "BOARD PWR", pwr_s, p->pot);
+    draw_kv(g, p, sx, ky, colw - 6, gfx_text_width(F_MICRO, "BOARD PWR") > colw - 6 ? "POWER" : "BOARD PWR", pwr_s, p->pot);
+    if (tm->gpu_rpm > 0 && gfx_text_width(F_MONO_B, fan_s) > colw - 4)
+        snprintf(fan_s, sizeof(fan_s), "%d%%", tm->gpu_fan_pct);   /* rpm still shows in Thermals */
     draw_kv(g, p, sx + colw, ky, colw - 4, "COOLER", fan_s, p->ink);
     const char *lim_lbl = (tm->fr_temp >= 10 || tm->fr_hw >= 10 || tm->fr_pwr >= 10) ? "LIMIT" : "ENCODER";
     char lim_val[24];
