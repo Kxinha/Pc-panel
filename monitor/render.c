@@ -280,6 +280,15 @@ static void draw_bar_body(Gfx *g, const Palette *p, double x, double y, double w
         gfx_rect(g, floor(tx) - 0.5, y - 2.0, 2.0, h + 4.0, p->ink, 0.85);
     }
 }
+/* HH:MM of the reading being drawn, not of the moment of drawing: the same data always gives
+   the same frame, so a partial redraw never disagrees with a full one across a minute change */
+static void fmt_clock(const Telemetry *tm, char *out, size_t n) {
+    time_t now = tm->t > 0 ? (time_t)tm->t : time(NULL);
+    struct tm ltm;
+    localtime_r(&now, &ltm);
+    snprintf(out, n, "%02d:%02d", ltm.tm_hour, ltm.tm_min);
+}
+
 /* Every call is its own region, so a change repaints only this piece */
 #define draw_bar(g_, ...) do { Gfx *rg_ = (g_); if (gfx_region_begin(rg_)) draw_bar_body(rg_, __VA_ARGS__); gfx_region_end(rg_); } while (0)
 
@@ -535,11 +544,8 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
 
     /* Right side first, so the alert line knows how much room is left */
     double rx = W - 14;
-    time_t now = time(NULL);
-    struct tm ltm;
-    localtime_r(&now, &ltm);
     char clk[16];
-    snprintf(clk, sizeof(clk), "%02d:%02d", ltm.tm_hour, ltm.tm_min);
+    fmt_clock(tm, clk, sizeof(clk));
     rx -= 52;
     text_r(g, F_MONO_B, p->ink, 1.0, rx, 11, 52, 2, clk);
 
@@ -1215,10 +1221,7 @@ static void draw_system_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     const double pad = 16.0;
     double ix = x + pad, iy = y + 12, iw = w - pad * 2;
     char clk[16] = "";
-    if (show_clock) {
-        time_t now = time(NULL); struct tm ltm; localtime_r(&now, &ltm);
-        snprintf(clk, sizeof(clk), "%02d:%02d", ltm.tm_hour, ltm.tm_min);
-    }
+    if (show_clock) fmt_clock(tm, clk, sizeof(clk));
     draw_bay_header(g, p, ix, iy, iw, p->ok, "SYSTEM & ENGINE", show_clock ? clk : NULL, NULL, 0);
 
     double ry = iy + 28;
