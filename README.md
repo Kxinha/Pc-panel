@@ -42,6 +42,12 @@ web page. Settings in `~/.config/pc-panel` are kept.
 - **Storage**: free space, temperature, read and write speed and busy share per disk
 - **Top processes** by RAM, CPU and VRAM
 - **System**: uptime, kernel, NVIDIA driver, and what the panel itself costs
+- **Headset battery** (or another wireless device the kernel reports, such as a mouse or a
+  controller) in the top bar, with an alert at 10 % and 5 %
+
+On a window narrower than 1280 px (half of a 1080p screen, for example) it shows only the main
+panels in two columns: processor, graphics card, power or the running game, network, memory,
+temperatures and the top programs.
 
 A game is detected on its own; while it runs, readings come every 2 seconds instead of 5.
 

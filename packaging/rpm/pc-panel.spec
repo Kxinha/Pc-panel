@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.9.0
+Version:        0.9.1
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -41,6 +41,10 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Thu Dec 03 2026 PC Panel contributors - 0.9.1-1
+- Narrow window layout (below 1280 px, such as half of a 1080p screen) with only the main panels
+- Headset and other wireless device battery in the top bar, with a low battery alert
+
 * Thu Dec 03 2026 PC Panel contributors - 0.9.0-1
 - Native C Wayland monitor window (wl_shm, own 2D renderer, no browser, no Python) replaces the web dashboard
 - Readings every 5 s (2 s while a game runs), only changed parts are redrawn: about 0.04 % of one core

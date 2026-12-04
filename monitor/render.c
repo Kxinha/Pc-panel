@@ -487,43 +487,45 @@ static void draw_scope_body(Gfx *g, const Palette *p, const Telemetry *tm,
 
 /* ---------------- Section Renderers ---------------- */
 
+/* Headset (or other wireless device) battery chip for the top rail. Returns its width. */
+static double draw_hs_chip(Gfx *g, const Palette *p, const Telemetry *tm, double rx, double H) {
+    if (!tm->hs_ok) return 0;
+    char hs[40];
+    snprintf(hs, sizeof(hs), "%s %d%%%s", tm->hs_name, tm->hs_pct, tm->hs_charging ? " +" : "");
+    double tw = gfx_text_width(F_MICRO_MONO, hs);
+    double cw = tw + 46;
+    double x = rx - cw;
+    Color lc = tm->hs_charging ? p->ok : tm->nv_hs >= 1 ? nv_color(p, tm->nv_hs, p->warn) : p->ink2;
+    if (gfx_region_begin(g)) {
+        gfx_round_rect(g, x, 7, cw - 8, 22, 4, p->well, 0.9);
+        /* small battery glyph: body, tip, fill by level */
+        double bx = x + 8, by = H * 0.5 - 4;
+        gfx_rect(g, bx, by, 15, 8, lc, 0.55);
+        gfx_rect(g, bx + 1, by + 1, 13, 6, p->well, 1.0);
+        gfx_rect(g, bx + 15, by + 2, 2, 4, lc, 0.55);
+        double fw = 13.0 * tm->hs_pct / 100.0;
+        if (fw > 0.5) gfx_rect(g, bx + 1, by + 1, fw, 6, lc, 1.0);
+        gfx_text(g, F_MICRO_MONO, lc, 1.0, x + 31, 13, tw + 2, 0, hs);
+    }
+    gfx_region_end(g);
+    return cw;
+}
+
 static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderState *rs, int W, double H) {
+    /* Narrow window (half of a 1080p screen and below): only the essentials */
+    const bool narrow = W < 1280;
     gfx_rect(g, 0, 0, W, H, p->rail, 1.0);
     gfx_hline(g, 0, W, H - 1, p->line, 1.0);
 
     gfx_rect(g, 14, 11, 4, 14, p->cpu, 1.0);
     gfx_rect(g, 20, 15, 4, 10, p->gpu, 1.0);
     gfx_text(g, F_TITLE, p->ink, 1.0, 31, 11, 0, 0, "PC PANEL");
-    gfx_text(g, F_MICRO_MONO, p->muted, 0.88, 104, 13, 0, 0, "PURE C · 0 GPU · 0 PYTHON");
+    double sep = narrow ? 112 : 286;
+    if (!narrow) gfx_text(g, F_MICRO_MONO, p->muted, 0.88, 104, 13, 0, 0, "PURE C · 0 GPU · 0 PYTHON");
 
-    gfx_vline(g, 286, 9, H - 9, p->line, 1.0);
+    gfx_vline(g, sep, 9, H - 9, p->line, 1.0);
 
-    if (tm->nalerts > 0) {
-        Color ac = nv_color(p, tm->worst_nv, p->warn);
-        gfx_round_rect(g, 298, 8, 320, 20, 3, ac, 0.18);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "▲ %d ALERT%s · %s", tm->nalerts, tm->nalerts > 1 ? "S" : "", tm->alerts[0].text);
-        text_r(g, F_MICRO_MONO, ac, 1.0, 306, 13, 304, 0, msg);
-    } else {
-        gfx_circle(g, 306, H * 0.5, 3.5, p->ok, 1.0);
-        gfx_text(g, F_MICRO_MONO, p->ink2, 0.95, 316, 13, 160, 0, "ALL NOMINAL");
-    }
-
-    const char *modes[3] = {"1  MONOLITH", "2  FOCO", "3  ZEN"};
-    const ClickAction macts[3] = {ACT_MODE_MONOLITH, ACT_MODE_FOCUS, ACT_MODE_ZEN};
-    double mx = W * 0.5 - 160;
-    for (int i = 0; i < 3; i++) {
-        double bw = i == 0 ? 112 : 84;
-        bool active = (rs->mode == (DisplayMode)i);
-        if (active) {
-            gfx_round_rect(g, mx, 6, bw, H - 12, 4, p->well, 1.0);
-            gfx_rect(g, mx + 8, H - 7, bw - 16, 2, p->cpu, 0.9);
-        }
-        text_r(g, F_MICRO_MONO, active ? p->ink : p->muted, 1.0, mx, 12, bw, 1, modes[i]);
-        add_zone(rs, mx, 4, bw, H - 8, macts[i]);
-        mx += bw + 6;
-    }
-
+    /* Right side first, so the alert line knows how much room is left */
     double rx = W - 14;
     time_t now = time(NULL);
     struct tm ltm;
@@ -532,6 +534,9 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
     snprintf(clk, sizeof(clk), "%02d:%02d", ltm.tm_hour, ltm.tm_min);
     rx -= 52;
     text_r(g, F_MONO_B, p->ink, 1.0, rx, 11, 52, 2, clk);
+
+    rx -= 8;
+    rx -= draw_hs_chip(g, p, tm, rx, H);
 
     rx -= 72;
     gfx_round_rect(g, rx, 7, 64, 22, 4, p->well, 0.9);
@@ -546,25 +551,69 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
     text_r(g, F_MICRO_MONO, p->ink2, 1.0, rx + 21, 13, 104, 0, tbuf);
     add_zone(rs, rx, 5, 128, 26, ACT_NEXT_THEME);
 
-    /* Quick 1-click Pure White / Dark toggle */
-    rx -= 76;
-    gfx_round_rect(g, rx, 7, 68, 22, 4, p->well, 0.9);
-    text_r(g, F_MICRO_MONO, p->light ? p->ink : p->ink2, 1.0, rx, 13, 68, 1, p->light ? "[W] DARK" : "[W] WHITE");
-    add_zone(rs, rx, 5, 68, 26, ACT_TOGGLE_WHITE);
+    if (!narrow) {
+        /* Quick 1-click Pure White / Dark toggle */
+        rx -= 76;
+        gfx_round_rect(g, rx, 7, 68, 22, 4, p->well, 0.9);
+        text_r(g, F_MICRO_MONO, p->light ? p->ink : p->ink2, 1.0, rx, 13, 68, 1, p->light ? "[W] DARK" : "[W] WHITE");
+        add_zone(rs, rx, 5, 68, 26, ACT_TOGGLE_WHITE);
 
-    if (rs->noutputs > 1) {
-        rx -= 116;
-        gfx_round_rect(g, rx, 7, 108, 22, 4, p->well, 0.9);
-        char obuf[40];
-        snprintf(obuf, sizeof(obuf), "[M] %s", rs->output_label[0] ? rs->output_label : "DISPLAY");
-        text_r(g, F_MICRO_MONO, p->ink2, 1.0, rx + 6, 13, 96, 1, obuf);
-        add_zone(rs, rx, 5, 108, 26, ACT_NEXT_OUTPUT);
+        if (rs->noutputs > 1) {
+            rx -= 116;
+            gfx_round_rect(g, rx, 7, 108, 22, 4, p->well, 0.9);
+            char obuf[40];
+            snprintf(obuf, sizeof(obuf), "[M] %s", rs->output_label[0] ? rs->output_label : "DISPLAY");
+            text_r(g, F_MICRO_MONO, p->ink2, 1.0, rx + 6, 13, 96, 1, obuf);
+            add_zone(rs, rx, 5, 108, 26, ACT_NEXT_OUTPUT);
+        }
     }
 
-    rx -= 176;
-    char self_s[64];
-    snprintf(self_s, sizeof(self_s), "RAM %.1f MiB · %.2fms", tm->self_mib, tm->draw_ms);
-    text_r(g, F_MICRO_MONO, p->muted, 0.9, rx, 13, 168, 2, self_s);
+    /* Status between the title and the buttons */
+    double sx = sep + 12, sw = rx - 10 - sx;
+    if (tm->nalerts > 0) {
+        Color ac = nv_color(p, tm->worst_nv, p->warn);
+        double bw = fmin(320, sw);
+        if (bw > 40) {
+            gfx_round_rect(g, sx, 8, bw, 20, 3, ac, 0.18);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "▲ %d ALERT%s · %s", tm->nalerts, tm->nalerts > 1 ? "S" : "", tm->alerts[0].text);
+            text_r(g, F_MICRO_MONO, ac, 1.0, sx + 8, 13, bw - 16, 0, msg);
+        }
+    } else if (sw > 30) {
+        gfx_circle(g, sx + 8, H * 0.5, 3.5, p->ok, 1.0);
+        gfx_text(g, F_MICRO_MONO, p->ink2, 0.95, sx + 18, 13, fmin(160, sw - 20), 0, narrow ? "OK" : "ALL NOMINAL");
+    }
+
+    if (narrow) return;
+
+    /* Layout buttons in the middle, only when they clear the status line and the right side */
+    const char *modes[3] = {"1  MONOLITH", "2  FOCO", "3  ZEN"};
+    const ClickAction macts[3] = {ACT_MODE_MONOLITH, ACT_MODE_FOCUS, ACT_MODE_ZEN};
+    double mx = W * 0.5 - 160;
+    double left_end = sx + (tm->nalerts > 0 ? fmin(320, sw) : 120) + 12;
+    double self_w = 176;
+    bool show_self = rx - self_w - 8 > W * 0.5 + 160;
+    if (mx >= left_end && mx + 300 <= rx - 8) {
+        for (int i = 0; i < 3; i++) {
+            double bw = i == 0 ? 112 : 84;
+            bool active = (rs->mode == (DisplayMode)i);
+            if (active) {
+                gfx_round_rect(g, mx, 6, bw, H - 12, 4, p->well, 1.0);
+                gfx_rect(g, mx + 8, H - 7, bw - 16, 2, p->cpu, 0.9);
+            }
+            text_r(g, F_MICRO_MONO, active ? p->ink : p->muted, 1.0, mx, 12, bw, 1, modes[i]);
+            add_zone(rs, mx, 4, bw, H - 8, macts[i]);
+            mx += bw + 6;
+        }
+    } else {
+        show_self = false;
+    }
+
+    if (show_self) {
+        char self_s[64];
+        snprintf(self_s, sizeof(self_s), "RAM %.1f MiB · %.2fms", tm->self_mib, tm->draw_ms);
+        text_r(g, F_MICRO_MONO, p->muted, 0.9, rx - self_w - 8, 13, self_w, 2, self_s);
+    }
 }
 
 static void draw_cpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
@@ -905,8 +954,11 @@ static void draw_memory_ribbon(Gfx *g, const Palette *p, const Telemetry *tm,
     char rmain[64], rdet[128];
     snprintf(rmain, sizeof(rmain), "%.1f / %.1f GiB  (%.0f%%)", used_g, tot_g, used_f * 100.0);
     text_r(g, F_MONO_B, nv_color(p, tm->nv_ram, p->ink), 1.0, rx + 82, ry + 2, 240, 0, rmain);
-    snprintf(rdet, sizeof(rdet), "CACHE %.1fG  ·  AVAIL %.1fG  ·  SWAP %.0fM  ·  PSI %.1f%%",
-             cache_g, free_g, tm->ram_swap_kb / 1024.0, tm->ram_psi);
+    if (w < 1280)
+        snprintf(rdet, sizeof(rdet), "CACHE %.1fG · AVAIL %.1fG", cache_g, free_g);
+    else
+        snprintf(rdet, sizeof(rdet), "CACHE %.1fG  ·  AVAIL %.1fG  ·  SWAP %.0fM  ·  PSI %.1f%%",
+                 cache_g, free_g, tm->ram_swap_kb / 1024.0, tm->ram_psi);
     text_r(g, F_MICRO_MONO, p->muted, 0.95, rx + 320, ry + 4, ram_w - 320, 2, rdet);
 
     double by = y + 36, bh = 12.0;
@@ -943,7 +995,7 @@ static void draw_memory_ribbon(Gfx *g, const Palette *p, const Telemetry *tm,
         snprintf(vdet, sizeof(vdet), "TOP: %.18s %s", tm->prog_vram[0].name, tv);
     } else if (vtot > 0) snprintf(vdet, sizeof(vdet), "FREE %.1f GiB", fmax(0, vtot - vused));
     else snprintf(vdet, sizeof(vdet), "0 B NVML");
-    text_r(g, F_MICRO_MONO, p->muted, 0.95, vram_x + 280, ry + 4, vram_w - 280, 2, vdet);
+    if (vram_w - 280 >= 120) text_r(g, F_MICRO_MONO, p->muted, 0.95, vram_x + 280, ry + 4, vram_w - 280, 2, vdet);
 
     draw_bar(g, p, vram_x, by, vram_w, bh, vf * 100.0, nv_color(p, tm->nv_vram, p->vram), 85.0);
     char vsub[64];
@@ -1220,6 +1272,43 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
 
     double y0 = top_h;
     double body_h = H - y0;
+
+    /* Narrow window (for example half of a 1080p screen): two columns with only what matters,
+       processor and graphics card, power (or the game) and network, memory, temperatures and
+       the programs using the most. Disks and the system panel come back on a wider window. */
+    if (W < 1280) {
+        double cw = floor(W * 0.5), cw2 = W - cw;
+        double r1 = floor(body_h * 0.40);
+        double r2 = floor(body_h * 0.24);
+        double mem_h = 74.0;
+        double r3 = body_h - r1 - r2 - mem_h;
+        { if (gfx_region_begin(g)) draw_cpu_bay(g, p, tm, 0, y0, cw, r1, false); gfx_region_end(g); }
+        gfx_vline(g, cw, y0, y0 + r1, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_gpu_bay(g, p, tm, cw, y0, cw2, r1, false); gfx_region_end(g); }
+        double y2 = y0 + r1;
+        gfx_hline(g, 0, W, y2, p->line, 1.0);
+        if (tm->game_active) {
+            { if (gfx_region_begin(g)) draw_game_bay(g, p, tm, 0, y2, cw, r2, false); gfx_region_end(g); }
+        } else {
+            { if (gfx_region_begin(g)) draw_power_bay(g, p, tm, 0, y2, cw, r2); gfx_region_end(g); }
+        }
+        gfx_vline(g, cw, y2, y2 + r2, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_net_bay(g, p, tm, cw, y2, cw2, r2); gfx_region_end(g); }
+        double my = y2 + r2;
+        gfx_hline(g, 0, W, my, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_memory_ribbon(g, p, tm, 0, my, W, mem_h); gfx_region_end(g); }
+        gfx_hline(g, 0, W, my + mem_h, p->line, 1.0);
+        double ly = my + mem_h;
+        if (r3 > 60) {
+            { if (gfx_region_begin(g)) draw_thermals_bay(g, p, tm, 0, ly, cw, r3); gfx_region_end(g); }
+            gfx_vline(g, cw, ly, H, p->line, 1.0);
+            { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, cw, ly, cw2, r3); gfx_region_end(g); }
+        }
+        if (rs->mode == MODE_ZEN && rs->zen_reveal) {
+            { if (gfx_region_begin(g)) draw_top_rail(g, p, tm, rs, W, 36.0); gfx_region_end(g); }
+        }
+        return;
+    }
 
     if (rs->mode == MODE_FOCUS) {
         double top_band = tm->game_active ? body_h * 0.25 : 0.0;

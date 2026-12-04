@@ -325,7 +325,7 @@ static struct {
 
     /* Slow readings and when they last ran */
     bool fast;                    /* a game runs: slow readings come sooner */
-    double t_gpu_slow, t_fans, t_procs, t_space, t_slow_temp;
+    double t_gpu_slow, t_fans, t_procs, t_space, t_slow_temp, t_headset;
     char net_rx_path[96], net_tx_path[96];
 } g_st;
 
@@ -1352,6 +1352,49 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
     }
 }
 
+/* Wireless headset, mouse or controller battery: power_supply entries with scope
+   Device (a notebook battery has scope System or none). The folder disappears when the
+   device is switched off, so it is looked up again every 30 s instead of kept open. */
+static void sample_headset(Telemetry *tm, double now) {
+    if (!due(&g_st.t_headset, now, 30.0)) return;
+    tm->hs_ok = false;
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char base[300], path[340], v[96];
+        snprintf(base, sizeof(base), "/sys/class/power_supply/%.250s", e->d_name);
+        snprintf(path, sizeof(path), "%s/scope", base);
+        if (!read_file_str(path, v, sizeof(v)) || strncmp(v, "Device", 6) != 0) continue;
+        long long pct = -1;
+        snprintf(path, sizeof(path), "%s/capacity", base);
+        if (!read_file_ll(path, &pct) || pct < 0 || pct > 100) continue;
+        snprintf(path, sizeof(path), "%s/status", base);
+        if (!read_file_str(path, v, sizeof(v))) continue;
+        bool chg = strncmp(v, "Charging", 8) == 0;
+        if (!chg && strncmp(v, "Discharging", 11) != 0 && strncmp(v, "Full", 4) != 0 &&
+            strncmp(v, "Not charging", 12) != 0) continue;
+        char model[96] = "";
+        snprintf(path, sizeof(path), "%s/model_name", base);
+        read_file_str(path, model, sizeof(model));
+        char up[96];
+        size_t i = 0;
+        for (; model[i] && i < sizeof(up) - 1; i++) up[i] = (char)toupper((unsigned char)model[i]);
+        up[i] = 0;
+        const char *name = (strstr(up, "VOID") || strstr(up, "HEADSET") || strstr(up, "HEADPHONE") ||
+                            strstr(up, "ARCTIS") || strstr(up, "CLOUD") || strstr(up, "BARRACUDA"))
+                           ? "HEADSET" : (strstr(up, "MOUSE") ? "MOUSE" :
+                             (strstr(up, "CONTROLLER") || strstr(up, "GAMEPAD") || strstr(up, "DUALSENSE") ? "PAD" : "DEVICE"));
+        tm->hs_ok = true;
+        tm->hs_pct = (int)pct;
+        tm->hs_charging = chg;
+        snprintf(tm->hs_name, sizeof(tm->hs_name), "%s", name);
+        if (strcmp(name, "HEADSET") == 0) break;   /* a headset wins over other devices */
+    }
+    closedir(d);
+}
+
 void data_sample(Telemetry *tm) {
     if (!g_st.inited) data_init(tm, true);
     double now_mono = mono_sec();
@@ -1365,6 +1408,7 @@ void data_sample(Telemetry *tm) {
     g_st.fast = tm->game_active;
     sample_cpu(tm, dt);
     sample_mem(tm);
+    sample_headset(tm, now_mono);
     sample_gpu(tm, now_mono);
     sample_thermals_fans(tm, now_mono);
     sample_disks(tm, dt, now_mono);
@@ -1414,6 +1458,8 @@ void data_sample(Telemetry *tm) {
     tm->nv_ram  = ram_pct >= 94 ? 3 : ram_pct >= 88 ? 2 : ram_pct >= 82 ? 1 : 0;
     tm->nv_pot  = 0;
 
+    tm->nv_hs = (!tm->hs_ok || tm->hs_charging) ? 0 : tm->hs_pct <= 5 ? 3 : tm->hs_pct <= 10 ? 2 : tm->hs_pct <= 20 ? 1 : 0;
+
     tm->nalerts = 0;
     tm->worst_nv = 0;
     if (tm->nv_cpu >= 2 && tm->nalerts < MAX_ALERTS) {
@@ -1435,6 +1481,11 @@ void data_sample(Telemetry *tm) {
         snprintf(tm->alerts[tm->nalerts].text, 96, tm->net_ping < 0 ? "Internet offline" : "High ping %.0f ms", tm->net_ping);
         tm->alerts[tm->nalerts++].nv = tm->nv_net;
         if (tm->nv_net > tm->worst_nv) tm->worst_nv = tm->nv_net;
+    }
+    if (tm->nv_hs >= 2 && tm->nalerts < MAX_ALERTS) {
+        snprintf(tm->alerts[tm->nalerts].text, 96, "%s battery %d%%", tm->hs_name[0] == 'H' ? "Headset" : "Device", tm->hs_pct);
+        tm->alerts[tm->nalerts++].nv = tm->nv_hs;
+        if (tm->nv_hs > tm->worst_nv) tm->worst_nv = tm->nv_hs;
     }
 
     /* Append to chronological history ring (skip first sample before CPU deltas settle) */
@@ -1470,6 +1521,7 @@ void data_sample(Telemetry *tm) {
 
 void data_fill_demo(Telemetry *tm, bool gaming) {
     memset(tm, 0, sizeof(*tm));
+    tm->hs_ok = true; tm->hs_pct = 64; tm->hs_charging = false; snprintf(tm->hs_name, sizeof(tm->hs_name), "HEADSET");
     tm->connected = true;
     tm->has_data = true;
     tm->passo = 2.0;

@@ -1,3 +1,17 @@
+## 0.9.1: half screen layout, headset battery
+
+- **Half of a 1080p screen looks right now.** Below 1280 px of width the window switches to two
+  columns with only the main panels: processor and graphics card, power (the game while one runs)
+  and network, memory and VRAM, temperatures and fans, and the programs using the most. Storage
+  and the system panel come back on a wider window. The top bar keeps the status, theme, full
+  screen, battery and clock; the layout keys `1` `2` `3` and `W` still work.
+- **Headset battery** in the top bar, read from the kernel (`/sys/class/power_supply`, any device
+  whose driver reports its battery there; checked with a Corsair Void Elite): level, a `+` while
+  charging, and an alert at 10 % and 5 %. Looked up every 30 s, so a headset switched on
+  later shows up by itself.
+- The top bar no longer draws the layout buttons over the alert line when the window is narrower
+  than they need.
+
 ## 0.9.0: native window, 0.04 % of one core
 
 PC Panel is now a **native Wayland window written in C** instead of a web page served by Python.

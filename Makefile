@@ -3,7 +3,7 @@ DESTDIR ?=
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
-VERSION := 0.9.0
+VERSION := 0.9.1
 ARCH := $(shell uname -m)
 
 MONITOR_SRCS := monitor/main.c monitor/data.c monitor/gfx.c monitor/render.c \
