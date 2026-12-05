@@ -299,6 +299,8 @@ static struct {
     DiskSrc disks[MAX_DISKS];
     int ndisks;
 
+    FILE *swaps;
+
     /* Network */
     char net_iface[32];
     uint32_t gw_ip;
@@ -694,6 +696,7 @@ void data_init(Telemetry *tm, bool enable_nvml) {
 
 void data_shutdown(void) {
     hot_close_all();
+    if (g_st.swaps) { fclose(g_st.swaps); g_st.swaps = NULL; }
     if (g_st.icmp_fd >= 0) { close(g_st.icmp_fd); g_st.icmp_fd = -1; }
     if (g_nv.ok && g_nv.shutdown) g_nv.shutdown();
     if (g_nv.dl) { dlclose(g_nv.dl); g_nv.dl = NULL; g_nv.ok = false; }
@@ -843,6 +846,19 @@ static void sample_cpu(Telemetry *tm, double dt) {
     }
 }
 
+/* /proc/swaps escapes whitespace in names. Read the kernel's type column so
+   zram, disk partitions and multiple swap files are handled independently. */
+static double swap_file_used_kb(FILE *swaps) {
+    char header[128], type[16];
+    if (!fgets(header, sizeof(header), swaps)) return NAN;
+    double total = 0;
+    unsigned long long used;
+    int fields;
+    while ((fields = fscanf(swaps, "%*s %15s %*s %llu %*s", type, &used)) == 2)
+        if (strcmp(type, "file") == 0) total += (double)used;
+    return fields == EOF && !ferror(swaps) ? total : NAN;
+}
+
 static void sample_mem(Telemetry *tm) {
     static char mbuf[8192];
     if (read_hot("/proc/meminfo", mbuf, sizeof(mbuf)) <= 0) return;
@@ -869,6 +885,14 @@ static void sample_mem(Telemetry *tm) {
     tm->ram_used_kb = fmax(0, tot - avail);
     tm->ram_cache_kb = buf + cach + srecl;
     tm->ram_swap_kb = fmax(0, stot - sfree);
+    tm->swap_file_kb = 0;
+    if (tm->ram_swap_kb > 0) {
+        if (!g_st.swaps) g_st.swaps = fopen("/proc/swaps", "re");
+        if (g_st.swaps) {
+            rewind(g_st.swaps);
+            tm->swap_file_kb = swap_file_used_kb(g_st.swaps);
+        } else tm->swap_file_kb = NAN;
+    }
 
     char pbuf[128];
     if (read_hot_str("/proc/pressure/memory", pbuf, sizeof(pbuf))) {
@@ -1191,8 +1215,6 @@ static void sample_net(Telemetry *tm, double dt) {
         tm->net_loss = g_st.ping_n > 0 ? 100.0 * lost / g_st.ping_n : 0.0;
         tm->net_jit = jit_n > 0 ? jit_sum / jit_n : (double)NAN;
     }
-    tm->nv_net = (tm->net_ping < 0) ? 3 : (tm->net_loss >= 5 || tm->net_ping >= 150) ? 2 :
-                 (tm->net_loss >= 1 || tm->net_ping >= 90) ? 1 : 0;
 }
 
 static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
@@ -1395,11 +1417,93 @@ static void sample_headset(Telemetry *tm, double now) {
     closedir(d);
 }
 
+/* Each kind contributes at most one row. Insert on severity, preserving a
+   predictable order among equal levels. Only active alerts format strings. */
+static AlertItem *active_alert(Telemetry *tm, AlertKind kind, int level, int visible_from) {
+    double now = tm->sample_mono > 0 ? tm->sample_mono : tm->t;
+    for (int i = 1; i <= level; i++) {
+        if (i > tm->alert_clock[kind].level || now < tm->alert_clock[kind].since[i])
+            tm->alert_clock[kind].since[i] = now;
+    }
+    tm->alert_clock[kind].level = level;
+    if (level < visible_from) return NULL;
+
+    int i = tm->nalerts++;
+    while (i > 0 && tm->alerts[i - 1].nv < level) {
+        tm->alerts[i] = tm->alerts[i - 1];
+        i--;
+    }
+    AlertItem *item = &tm->alerts[i];
+    item->nv = level;
+    item->since = tm->t - (now - tm->alert_clock[kind].since[level]);
+    return item;
+}
+
+/* Zero in a limit table disables that tier, as for temperature warnings. */
+static int upper_alert(Telemetry *tm, AlertKind kind, const char *name, double reading,
+                       const char *unit, const int limits[4], int visible_from) {
+    int level = 0;
+    for (int i = 1; i <= 3; i++)
+        if (limits[i] && reading >= limits[i]) level = i;
+    AlertItem *item = active_alert(tm, kind, level, visible_from);
+    if (item) {
+        snprintf(item->text, sizeof(item->text), "%s %.0f%s", name, reading, unit);
+        snprintf(item->limit, sizeof(item->limit), ">= %d%s", limits[level], unit);
+    }
+    return level;
+}
+
+void data_evaluate_alerts(Telemetry *tm) {
+    tm->nalerts = 0;
+    double ram_pct = tm->ram_tot_kb > 0 ? 100 * tm->ram_used_kb / tm->ram_tot_kb : 0;
+    double vram_pct = tm->vram_tot_mib > 0 ? 100 * tm->vram_mib / tm->vram_tot_mib : 0;
+    int temp = upper_alert(tm, ALERT_CPU_TEMP, "CPU", tm->cpu_temp, "°C", (int[]){0, 0, 85, CPU_CRIT_C}, 2);
+    int load = upper_alert(tm, ALERT_CPU_LOAD, "CPU load", tm->cpu_uso, "%", (int[]){0, 95, 0, 0}, 1);
+    tm->nv_cpu = temp > load ? temp : load;
+    tm->nv_gpu = upper_alert(tm, ALERT_GPU_TEMP, "GPU", tm->gpu_temp, "°C", (int[]){0, 0, 80, GPU_CRIT_C}, 2);
+    tm->nv_vram = upper_alert(tm, ALERT_VRAM, "VRAM", vram_pct, "%", (int[]){0, 85, 88, 94}, 2);
+    tm->nv_ram = upper_alert(tm, ALERT_RAM, "RAM", ram_pct, "%", (int[]){0, 82, 88, 94}, 1);
+
+    AlertItem *item = active_alert(tm, ALERT_SWAP_FILE, tm->swap_file_kb > 0, 1);
+    if (item) {
+        if (tm->swap_file_kb < 1024)
+            snprintf(item->text, sizeof(item->text), "Swap file %.0f KiB", tm->swap_file_kb);
+        else
+            snprintf(item->text, sizeof(item->text), "Swap file %.1f MiB", tm->swap_file_kb / 1024);
+        snprintf(item->limit, sizeof(item->limit), "> 0 KiB");
+    }
+
+    tm->nv_net = (tm->net_ping < 0) ? 3 : (tm->net_loss >= 5 || tm->net_ping >= 150) ? 2 :
+                 (tm->net_loss >= 1 || tm->net_ping >= 90) ? 1 : 0;
+    item = active_alert(tm, ALERT_NETWORK, tm->nv_net, 2);
+    if (item) {
+        if (tm->net_ping < 0) {
+            snprintf(item->text, sizeof(item->text), "Internet offline");
+            snprintf(item->limit, sizeof(item->limit), "No ping reply");
+        } else {
+            if (tm->net_loss >= 5)
+                snprintf(item->text, sizeof(item->text), "Packet loss %.1f%%", tm->net_loss);
+            else
+                snprintf(item->text, sizeof(item->text), "High ping %.0f ms", tm->net_ping);
+            snprintf(item->limit, sizeof(item->limit), "150 ms or 5%% loss");
+        }
+    }
+
+    tm->nv_hs = (!tm->hs_ok || tm->hs_charging) ? 0 : tm->hs_pct <= 5 ? 3 : tm->hs_pct <= 10 ? 2 : tm->hs_pct <= 20 ? 1 : 0;
+    item = active_alert(tm, ALERT_BATTERY, tm->nv_hs, 2);
+    if (item) {
+        snprintf(item->text, sizeof(item->text), "%s battery %d%%", tm->hs_name[0] == 'H' ? "Headset" : "Device", tm->hs_pct);
+        snprintf(item->limit, sizeof(item->limit), "<= %d%%", tm->nv_hs == 3 ? 5 : 10);
+    }
+    tm->worst_nv = tm->nalerts ? tm->alerts[0].nv : 0;
+}
+
 void data_sample(Telemetry *tm) {
     if (!g_st.inited) data_init(tm, true);
     double now_mono = mono_sec();
     double dt = g_st.last_mono > 0 ? (now_mono - g_st.last_mono) : 0.0;
     g_st.last_mono = now_mono;
+    tm->sample_mono = now_mono;
     tm->t = (double)time(NULL);
     tm->seq++;
     tm->connected = true;
@@ -1449,44 +1553,7 @@ void data_sample(Telemetry *tm) {
     char ubuf[64];
     if (read_hot_str("/proc/uptime", ubuf, sizeof(ubuf))) tm->uptime = strtod(ubuf, NULL);
 
-    /* Alert evaluation */
-    double ram_pct = tm->ram_tot_kb > 0 ? 100.0 * tm->ram_used_kb / tm->ram_tot_kb : 0;
-    double vram_pct = tm->vram_tot_mib > 0 ? 100.0 * tm->vram_mib / tm->vram_tot_mib : 0;
-    tm->nv_cpu  = (!isnan(tm->cpu_temp) && tm->cpu_temp >= 92) ? 3 : (!isnan(tm->cpu_temp) && tm->cpu_temp >= 85) ? 2 : (tm->cpu_uso >= 95) ? 1 : 0;
-    tm->nv_gpu  = (!isnan(tm->gpu_temp) && tm->gpu_temp >= 86) ? 3 : (!isnan(tm->gpu_temp) && tm->gpu_temp >= 80) ? 2 : 0;
-    tm->nv_vram = vram_pct >= 94 ? 3 : vram_pct >= 88 ? 2 : vram_pct >= 85 ? 1 : 0;
-    tm->nv_ram  = ram_pct >= 94 ? 3 : ram_pct >= 88 ? 2 : ram_pct >= 82 ? 1 : 0;
-    tm->nv_pot  = 0;
-
-    tm->nv_hs = (!tm->hs_ok || tm->hs_charging) ? 0 : tm->hs_pct <= 5 ? 3 : tm->hs_pct <= 10 ? 2 : tm->hs_pct <= 20 ? 1 : 0;
-
-    tm->nalerts = 0;
-    tm->worst_nv = 0;
-    if (tm->nv_cpu >= 2 && tm->nalerts < MAX_ALERTS) {
-        snprintf(tm->alerts[tm->nalerts].text, 96, "CPU %.0f°C", tm->cpu_temp);
-        tm->alerts[tm->nalerts++].nv = tm->nv_cpu;
-        if (tm->nv_cpu > tm->worst_nv) tm->worst_nv = tm->nv_cpu;
-    }
-    if (tm->nv_gpu >= 2 && tm->nalerts < MAX_ALERTS) {
-        snprintf(tm->alerts[tm->nalerts].text, 96, "GPU %.0f°C", tm->gpu_temp);
-        tm->alerts[tm->nalerts++].nv = tm->nv_gpu;
-        if (tm->nv_gpu > tm->worst_nv) tm->worst_nv = tm->nv_gpu;
-    }
-    if (tm->nv_vram >= 2 && tm->nalerts < MAX_ALERTS) {
-        snprintf(tm->alerts[tm->nalerts].text, 96, "VRAM %.0f%%", vram_pct);
-        tm->alerts[tm->nalerts++].nv = tm->nv_vram;
-        if (tm->nv_vram > tm->worst_nv) tm->worst_nv = tm->nv_vram;
-    }
-    if (tm->nv_net >= 2 && tm->nalerts < MAX_ALERTS) {
-        snprintf(tm->alerts[tm->nalerts].text, 96, tm->net_ping < 0 ? "Internet offline" : "High ping %.0f ms", tm->net_ping);
-        tm->alerts[tm->nalerts++].nv = tm->nv_net;
-        if (tm->nv_net > tm->worst_nv) tm->worst_nv = tm->nv_net;
-    }
-    if (tm->nv_hs >= 2 && tm->nalerts < MAX_ALERTS) {
-        snprintf(tm->alerts[tm->nalerts].text, 96, "%s battery %d%%", tm->hs_name[0] == 'H' ? "Headset" : "Device", tm->hs_pct);
-        tm->alerts[tm->nalerts++].nv = tm->nv_hs;
-        if (tm->nv_hs > tm->worst_nv) tm->worst_nv = tm->nv_hs;
-    }
+    data_evaluate_alerts(tm);
 
     /* Append to chronological history ring (skip first sample before CPU deltas settle) */
     if (tm->seq >= 2) {
@@ -1619,6 +1686,8 @@ void data_fill_demo(Telemetry *tm, bool gaming) {
     tm->uptime = 22400;
     snprintf(tm->kernel, sizeof(tm->kernel), "7.3.6-arch1-2");
     snprintf(tm->driver, sizeof(tm->driver), "620.73.04");
+
+    data_evaluate_alerts(tm);
 
     tm->nhist = 180;
     for (int i = 0; i < tm->nhist; i++) {

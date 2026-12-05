@@ -51,11 +51,24 @@ temperatures and the top programs.
 
 A game is detected on its own; while it runs, readings come every 2 seconds instead of 5.
 
+## Alerts in the monitor
+
+The alert with the highest severity appears first. Click the alert to see all active readings,
+the threshold each one reached and how long it has met that threshold. Focus shows how close
+the CPU and GPU temperatures are to critical. In Zen, a compact alert stays visible while the
+top bar is hidden. These details also work in the two-column layout.
+
+RAM usage raises a warning at 82%, high at 88% and critical at 94%. A swap file raises a warning
+as soon as it holds any pages and clears when its usage returns to zero. The reading counts
+space occupied in regular swap files. Compressed zram and swap partitions are excluded from this
+alert. Pages can remain in a swap file after disk activity has stopped.
+
 ## Using the window
 
 | Key | Does |
 |---|---|
 | `1` `2` `3` | Layout: Monolith, Focus (bigger numbers), Zen |
+| `A` | Open or close alert details |
 | `T` / `Shift+T` | Next / previous theme (10 themes) |
 | `W` | Light or dark |
 | `M` | Move the window to the next screen |
@@ -94,7 +107,7 @@ How it gets there:
 
 ## Not in this version
 
-The 0.8.0 web dashboard had features the native window does not have yet: fan control, alert
+The 0.8.0 web dashboard had features the native window does not have yet: fan control, configurable alert
 thresholds and desktop notifications, the 24 h history, black box, game sessions, MangoHud FPS,
 SSD wear from SMART, the energy cost per day, and the self update button. The FPS card and the SSD
 health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--gaming`).

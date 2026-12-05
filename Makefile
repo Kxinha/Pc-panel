@@ -3,7 +3,7 @@ DESTDIR ?=
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
-VERSION := 0.9.2
+VERSION := 0.10.0
 ARCH := $(shell uname -m)
 
 MONITOR_SRCS := monitor/main.c monitor/data.c monitor/gfx.c monitor/render.c \
@@ -51,12 +51,14 @@ bundle: bin/pc-panel-tray bin/pc-panel-monitor
 check: bin/pc-panel-monitor
 	sh -n install.sh
 	sh -n packaging/appimage/build.sh
+	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/alerts tests/alerts.c monitor/data.c $(LDFLAGS) -lm -ldl
+	bin/alerts
 	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -Imonitor $(MONITOR_CFLAGS) -o bin/partial-redraw tests/partial-redraw.c \
 		monitor/data.c monitor/gfx.c monitor/render.c $(LDFLAGS) -lm -ldl
 	bin/partial-redraw
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --demo --width 1920 --height 1080 --screenshot bin/check-wide.ppm
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --gaming --width 960 --height 1044 --screenshot bin/check-narrow.ppm
-	rm -f bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm
+	rm -f bin/alerts bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm
 
 clean:
-	rm -f bin/pc-panel-tray bin/pc-panel-monitor bin/partial-redraw bin/check-*.ppm pc-panel-*.tar.gz
+	rm -f bin/pc-panel-tray bin/pc-panel-monitor bin/alerts bin/partial-redraw bin/check-*.ppm pc-panel-*.tar.gz

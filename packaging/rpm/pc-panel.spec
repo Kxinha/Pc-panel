@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.9.2
+Version:        0.10.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -41,6 +41,9 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Sat Dec 05 2026 PC Panel contributors - 0.10.0-1
+- Prioritized alerts, RAM and swap file monitoring, and alert details in all layouts
+
 * Thu Dec 03 2026 PC Panel contributors - 0.9.2-1
 - No cut off numbers on narrow windows (graphics card fan, chart stats, legend overlap)
 - Memory safety fixes (tray autostart file, font atlas allocation); old 0.8.0 files removed
