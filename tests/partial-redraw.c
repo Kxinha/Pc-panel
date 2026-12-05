@@ -55,17 +55,50 @@ static void wobble(Telemetry *tm, int step) {
     for (int i = 0; i < tm->ntemps; i++) if (rnd() < 0.2) { tm->temps[i].c = round(30 + rnd() * 60); tm->temps[i].nv = rnd() < 0.1 ? 2 : 0; }
     for (int i = 0; i < tm->nprog_ram; i++) if (rnd() < 0.2) tm->prog_ram[i].val = 1e5 + rnd() * 2e6;
     if (rnd() < 0.1) tm->nprog_cpu = (int)(rnd() * 4);
-    if (rnd() < 0.1) tm->worst_nv = (int)(rnd() * 4);
+    tm->swap_file_kb = (step % 45 < 15) ? 8192 : 0;
+    data_evaluate_alerts(tm);
     if (rnd() < 0.08) tm->game_active = !tm->game_active;
     if (rnd() < 0.05) tm->uptime += 60;
-    (void)step;
     push_hist(tm);
+}
+
+static bool check_alert_navigation(void) {
+    Telemetry tm = {0};
+    tm.nalerts = 1;
+    tm.alerts[0] = (AlertItem){.text = "RAM 94%", .nv = 3, .limit = ">= 94%", .since = 100};
+    tm.t = 200;
+    GfxRegions record;
+    const int widths[] = {480, 960, 1920};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        for (int mode = MODE_MONOLITH; mode <= MODE_ZEN; mode++) {
+            RenderState rs = {.mode = mode};
+            render_record(widths[i], 900, &tm, &rs, &record);
+            bool clickable = false;
+            for (int k = 0; k < rs.nzones; k++) {
+                const ClickZone *z = &rs.zones[k];
+                if (z->action == ACT_TOGGLE_ALERTS &&
+                    render_hit_test(&rs, z->x + z->w / 2, z->y + z->h / 2) == ACT_TOGGLE_ALERTS)
+                    clickable = true;
+            }
+            if (!clickable) return false;
+            if (mode == MODE_ZEN && render_hit_test(&rs, widths[i] / 2, 885) != ACT_TOGGLE_ALERTS)
+                return false;
+            rs.alert_details = true;
+            render_record(widths[i], 900, &tm, &rs, &record);
+            if (rs.nzones != 1 || rs.zones[0].action != ACT_TOGGLE_ALERTS) return false;
+        }
+    }
+    RenderState rs = {.mode = MODE_ZEN};
+    tm.nalerts = 0;
+    render_record(960, 900, &tm, &rs, &record);
+    return render_hit_test(&rs, 480, 885) == ACT_NONE;
 }
 
 int main(int argc, char **argv) {
     int steps = argc > 1 ? atoi(argv[1]) : 400;
     srand(12345);
     gfx_fonts_init();
+    if (!check_alert_navigation()) { fputs("Alert navigation failed\n", stderr); return 1; }
     static Telemetry tm;
     data_fill_demo(&tm, false);
     tm.ncores = 16;
@@ -85,6 +118,7 @@ int main(int argc, char **argv) {
     double share_redrawn = 0.0;   /* sum over partial steps of redrawn share of the window */
     for (int st = 0; st < steps; st++) {
         wobble(&tm, st);
+        rs.alert_details = st % 27 < 4;
         if (rnd() < 0.04) rs.theme = (rs.theme + 1) % NUM_THEMES;
         if (rnd() < 0.03) rs.mode = (DisplayMode)((rs.mode + 1) % 3);
         if (rnd() < 0.05) rs.zen_reveal = !rs.zen_reveal;

@@ -10,7 +10,13 @@
 #define MAX_FANS 12
 #define MAX_DISKS 10
 #define MAX_PROGS 8
-#define MAX_ALERTS 8
+#define CPU_CRIT_C 92
+#define GPU_CRIT_C 86
+
+typedef enum {
+    ALERT_CPU_TEMP, ALERT_CPU_LOAD, ALERT_GPU_TEMP, ALERT_VRAM, ALERT_RAM,
+    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, MAX_ALERTS
+} AlertKind;
 
 typedef struct {
     double t;
@@ -71,6 +77,8 @@ typedef struct {
 
 typedef struct {
     char text[96];
+    char limit[64];
+    double since;
     int nv;
 } AlertItem;
 
@@ -81,6 +89,7 @@ typedef struct {
     int seq;
     double passo;
     double t;
+    double sample_mono; /* monotonic seconds at the last live sample */
 
     /* Self footprint */
     double self_mib;
@@ -130,6 +139,7 @@ typedef struct {
     double ram_disp_kb;
     double ram_cache_kb;
     double ram_swap_kb;
+    double swap_file_kb; /* used in regular swap files only; NaN if unavailable */
     double ram_swap_mibs;
     double ram_psi;
     int nv_ram;
@@ -216,6 +226,10 @@ typedef struct {
     int nalerts;
     int worst_nv;
     AlertItem alerts[MAX_ALERTS];
+    struct {
+        int level;
+        double since[4]; /* start of each continuously exceeded level */
+    } alert_clock[MAX_ALERTS];
 
     /* History ring (chronological) */
     int nhist;
@@ -225,6 +239,7 @@ typedef struct {
 void data_init(Telemetry *tm, bool enable_nvml);
 void data_shutdown(void);
 void data_sample(Telemetry *tm);
+void data_evaluate_alerts(Telemetry *tm);
 void data_fill_demo(Telemetry *tm, bool gaming);
 void data_update_self_rss(Telemetry *tm);
 

@@ -528,11 +528,80 @@ static double draw_hs_chip(Gfx *g, const Palette *p, const Telemetry *tm, double
     return cw;
 }
 
+static const char *alert_level(int nv) {
+    return nv == 3 ? "CRITICAL" : nv == 2 ? "HIGH" : "WARN";
+}
+
+static void draw_alert_badge(Gfx *g, const Palette *p, const Telemetry *tm, RenderState *rs,
+                             double x, double y, double w) {
+    const AlertItem *first = &tm->alerts[0];
+    Color color = nv_color(p, first->nv, p->warn);
+    char title[144], more[16] = "";
+    if (tm->nalerts > 1) snprintf(more, sizeof(more), "  +%d", tm->nalerts - 1);
+    snprintf(title, sizeof(title), "%s · %s%s", alert_level(first->nv), first->text, more);
+    gfx_round_rect(g, x, y, w, 24, 4, p->rail, 1);
+    gfx_round_rect(g, x, y, w, 24, 4, color, 0.18);
+    gfx_rect(g, x, y + 3, 3, 18, color, 1);
+    text_r(g, F_MICRO_MONO, color, 1, x + 9, y + 6, w - 30, 0, title);
+    gfx_text(g, F_MONO_B, color, 1, x + w - 18, y + 5, 14, 0, ">");
+    add_zone(rs, x, y, w, 24, ACT_TOGGLE_ALERTS);
+}
+
+static void draw_alert_details(Gfx *g, const Palette *p, const Telemetry *tm, RenderState *rs) {
+    /* A dedicated view gives each live condition room even on a half-width monitor. */
+    double w = fmin(720, g->w - 20), x = floor((g->w - w) / 2), y = 12;
+    bool compact = w < 440;
+    int row_h = compact ? 46 : 34;
+    int per_page = (g->h - 100) / row_h;
+    if (per_page < 1) per_page = 1;
+    int pages = (tm->nalerts + per_page - 1) / per_page;
+    int page = rs->alert_page % pages;
+    int start = page * per_page;
+    int end = start + per_page < tm->nalerts ? start + per_page : tm->nalerts;
+    double reading_w = (w - 24) * 0.45, limit_w = (w - 24) * 0.37;
+    gfx_text(g, F_TITLE, p->ink, 1, x, y + 5, w - 88, 0, "ACTIVE ALERTS");
+    gfx_round_rect(g, x + w - 86, y, 86, 24, 4, p->well, 1);
+    gfx_text(g, F_MICRO_MONO, p->ink2, 1, x + w - 86, y + 6, 86, 1, "[Esc] BACK");
+    add_zone(rs, x + w - 86, y, 86, 24, ACT_TOGGLE_ALERTS);
+    y += 38;
+    if (!compact) {
+        gfx_text(g, F_MICRO, p->muted, 1, x + 12, y, reading_w, 0, "CURRENT READING");
+        gfx_text(g, F_MICRO, p->muted, 1, x + 12 + reading_w, y, limit_w, 0, "THRESHOLD");
+        gfx_text(g, F_MICRO, p->muted, 1, x + w - 94, y, 82, 2, "AT THIS LEVEL");
+        y += 18;
+    }
+    for (int i = start; i < end; i++, y += row_h) {
+        const AlertItem *item = &tm->alerts[i];
+        Color color = nv_color(p, item->nv, p->ink);
+        gfx_rect(g, x, y, w, row_h - 2, p->bay, 1);
+        gfx_rect(g, x, y, 3, row_h - 2, color, 1);
+        char age[32], limit[96];
+        snprintf(limit, sizeof(limit), "%s · %s", alert_level(item->nv), item->limit);
+        fmt_dur(tm->t - item->since, age, sizeof(age));
+        text_r(g, F_MONO_B, color, 1, x + 12, y + 8, compact ? w - 60 : reading_w - 6, 0, item->text);
+        text_r(g, F_MICRO_MONO, p->ink2, 1, x + 12 + (compact ? 0 : reading_w),
+               y + (compact ? 26 : 10), compact ? w - 24 : limit_w, 0, limit);
+        text_r(g, F_MICRO_MONO, p->ink2, 1, x + w - 77, y + 10, 65, 2, age);
+    }
+    if (pages > 1) {
+        char next[48];
+        snprintf(next, sizeof(next), "PAGE %d/%d  ·  NEXT >", page + 1, pages);
+        gfx_round_rect(g, x, y, w, 22, 4, p->well, 1);
+        gfx_text(g, F_MICRO_MONO, p->ink2, 1, x, y + 4, w, 1, next);
+        add_zone(rs, x, y, w, 22, ACT_NEXT_ALERT_PAGE);
+    }
+}
+
 static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderState *rs, int W, double H) {
     /* Narrow window (half of a 1080p screen and below): only the essentials */
     const bool narrow = W < 1280;
     gfx_rect(g, 0, 0, W, H, p->rail, 1.0);
     gfx_hline(g, 0, W, H - 1, p->line, 1.0);
+
+    if (W < 660 && tm->nalerts > 0) {
+        draw_alert_badge(g, p, tm, rs, 8, 6, fmin(320, W - 16));
+        return;
+    }
 
     gfx_rect(g, 14, 11, 4, 14, p->cpu, 1.0);
     gfx_rect(g, 20, 15, 4, 10, p->gpu, 1.0);
@@ -585,14 +654,8 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
     /* Status between the title and the buttons */
     double sx = sep + 12, sw = rx - 10 - sx;
     if (tm->nalerts > 0) {
-        Color ac = nv_color(p, tm->worst_nv, p->warn);
         double bw = fmin(320, sw);
-        if (bw > 40) {
-            gfx_round_rect(g, sx, 8, bw, 20, 3, ac, 0.18);
-            char msg[128];
-            snprintf(msg, sizeof(msg), "▲ %d ALERT%s · %s", tm->nalerts, tm->nalerts > 1 ? "S" : "", tm->alerts[0].text);
-            text_r(g, F_MICRO_MONO, ac, 1.0, sx + 8, 13, bw - 16, 0, msg);
-        }
+        if (bw > 40) draw_alert_badge(g, p, tm, rs, sx, 6, bw);
     } else if (sw > 30) {
         gfx_circle(g, sx + 8, H * 0.5, 3.5, p->ok, 1.0);
         gfx_text(g, F_MICRO_MONO, p->ink2, 0.95, sx + 18, 13, fmin(160, sw - 20), 0, narrow ? "OK" : "ALL NOMINAL");
@@ -630,6 +693,36 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
     }
 }
 
+static void draw_headroom(Gfx *g, const Palette *p, double x, double y, double w,
+                          double temp, int critical) {
+    if (!isfinite(temp)) return;
+    double margin = critical - temp;
+    char text[48];
+    if (margin <= 0) snprintf(text, sizeof(text), "CRITICAL AT %d°C", critical);
+    else if (margin < 1) snprintf(text, sizeof(text), "<1°C TO CRITICAL");
+    else snprintf(text, sizeof(text), "%.0f°C TO CRITICAL", floor(margin));
+    text_r(g, F_MICRO_MONO, margin <= 0 ? p->crit : p->ink2, 1, x, y, w, 0, text);
+}
+
+/* Small Focus cards give their remaining height to the chart. */
+static void draw_compact_focus(Gfx *g, const Palette *p, const Telemetry *tm,
+                               double x, double y, double w, double h, bool gpu) {
+    double temp = gpu && !tm->gpu_ok ? NAN : gpu ? tm->gpu_temp : tm->cpu_temp;
+    char reading[24] = "—";
+    if (isfinite(temp)) snprintf(reading, sizeof(reading), "%.0f°C", temp);
+    int nv = gpu ? tm->nv_gpu : tm->nv_cpu;
+    text_r(g, w < 180 ? F_BIG_NUM : F_HERO_NUM, nv_color(p, nv, p->ink), 1, x, y, w, 0, reading);
+    if (h < 60) return;
+    draw_headroom(g, p, x, y + 47, w, temp, gpu ? GPU_CRIT_C : CPU_CRIT_C);
+    if (h < 120) return;
+    Trace traces[2] = {
+        {gpu ? g_gpu : g_cpu, gpu ? p->gpu : p->cpu, true, false, false, 1.9},
+        {gpu ? g_gpu_t : g_cpu_t, p->temp_ov, false, true, true, 1.3}
+    };
+    draw_scope(g, p, tm, x, y + 68, w, h - 68, traces, 2, 0, 100, false, 100,
+               30, gpu ? 90 : 95, NAN, NULL, "%", true, false);
+}
+
 static void draw_cpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
                          double x, double y, double w, double h, bool focus) {
     const double pad = 16.0;
@@ -638,6 +731,10 @@ static void draw_cpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     draw_bay_header(g, p, ix, iy, iw, p->cpu, "PROCESSOR", tm->cpu_name, st, tm->nv_cpu);
 
     double top_y = iy + 26;
+    if (focus && (w < 420 || h < 270)) {
+        draw_compact_focus(g, p, tm, ix, top_y, iw, y + h - top_y - 8, false);
+        return;
+    }
     double dial_r = focus ? 58.0 : 46.0;
     double dial_cx = ix + dial_r + 14;
     double dial_cy = top_y + dial_r + 10;
@@ -661,7 +758,8 @@ static void draw_cpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     gfx_text(g, F_MICRO, p->muted, 0.95, sx + (focus ? 124 : 102), top_y + 4, 100, 0, "PEAK CLOCK");
     text_r(g, focus ? F_BIG_NUM : F_MED_NUM, p->ink, 1.0, sx + (focus ? 124 : 102), top_y + (focus ? 22 : 24), sw - 102, 0, clk_s);
 
-    double ky = top_y + (focus ? 72 : 60);
+    if (focus) draw_headroom(g, p, sx, top_y + 60, sw, tm->cpu_temp, CPU_CRIT_C);
+    double ky = top_y + (focus ? 84 : 60);
     double colw = sw / 3.0;
     draw_kv(g, p, sx, ky, colw - 6, "PACKAGE", pwr_s, p->pot);
     draw_kv(g, p, sx + colw, ky, colw - 6, "LOAD 1M", load_s, p->ink);
@@ -716,6 +814,10 @@ static void draw_gpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     draw_bay_header(g, p, ix, iy, iw, p->gpu, "GRAPHICS", tm->gpu_name[0] ? tm->gpu_name : "GPU OFF (--no-gpu)", st, tm->nv_gpu);
 
     double top_y = iy + 26;
+    if (focus && (w < 420 || h < 270)) {
+        draw_compact_focus(g, p, tm, ix, top_y, iw, y + h - top_y - 8, true);
+        return;
+    }
     double dial_r = focus ? 58.0 : 46.0;
     double dial_cx = ix + dial_r + 14;
     double dial_cy = top_y + dial_r + 10;
@@ -746,7 +848,8 @@ static void draw_gpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     gfx_text(g, F_MICRO, p->muted, 0.95, sx + (focus ? 124 : 102), top_y + 4, 100, 0, "CORE CLOCK");
     text_r(g, focus ? F_BIG_NUM : F_MED_NUM, p->ink, 1.0, sx + (focus ? 124 : 102), top_y + (focus ? 22 : 24), sw - 102, 0, clk_s);
 
-    double ky = top_y + (focus ? 72 : 60);
+    if (focus) draw_headroom(g, p, sx, top_y + 60, sw, tm->gpu_ok ? tm->gpu_temp : NAN, GPU_CRIT_C);
+    double ky = top_y + (focus ? 84 : 60);
     double colw = sw / 3.0;
     draw_kv(g, p, sx, ky, colw - 6, gfx_text_width(F_MICRO, "BOARD PWR") > colw - 6 ? "POWER" : "BOARD PWR", pwr_s, p->pot);
     if (tm->gpu_rpm > 0 && gfx_text_width(F_MONO_B, fan_s) > colw - 4)
@@ -989,12 +1092,21 @@ static void draw_memory_ribbon(Gfx *g, const Palette *p, const Telemetry *tm,
     gfx_region_end(g);
 
     double ly = by + bh + 6;
-    gfx_rect(g, rx, ly + 3, 8, 5, p->ram, 1.0);
-    gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 12, ly + 1, 75, 0, "ACTIVE");
-    gfx_rect(g, rx + 80, ly + 3, 8, 5, p->cache, 1.0);
-    gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 92, ly + 1, 90, 0, "PAGE CACHE");
-    gfx_rect(g, rx + 188, ly + 3, 8, 5, p->well, 1.0);
-    gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 200, ly + 1, 75, 0, "FREE");
+    if (tm->swap_file_kb <= 0 || !isfinite(tm->swap_file_kb) || ram_w >= 430) {
+        gfx_rect(g, rx, ly + 3, 8, 5, p->ram, 1.0);
+        gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 12, ly + 1, 75, 0, "ACTIVE");
+        gfx_rect(g, rx + 80, ly + 3, 8, 5, p->cache, 1.0);
+        gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 92, ly + 1, 90, 0, "PAGE CACHE");
+        gfx_rect(g, rx + 188, ly + 3, 8, 5, p->well, 1.0);
+        gfx_text(g, F_MICRO_MONO, p->muted, 0.9, rx + 200, ly + 1, 75, 0, "FREE");
+    }
+    if (tm->swap_file_kb > 0) {
+        char swap[48], amount[24];
+        if (tm->swap_file_kb < 1024) snprintf(amount, sizeof(amount), "%.0f KiB", tm->swap_file_kb);
+        else fmt_kb(tm->swap_file_kb, amount, sizeof(amount));
+        snprintf(swap, sizeof(swap), "SWAP FILE %s", amount);
+        text_r(g, F_MICRO_MONO, p->warn, 1, rx, ly + 1, ram_w, 2, swap);
+    }
 
     gfx_vline(g, vram_x - pad * 0.5, y + 8, y + h - 8, p->line, 1.0);
 
@@ -1217,7 +1329,8 @@ static void draw_progs_bay(Gfx *g, const Palette *p, const Telemetry *tm,
 }
 
 static void draw_system_bay(Gfx *g, const Palette *p, const Telemetry *tm,
-                            double x, double y, double w, double h, bool show_clock) {
+                            double x, double y, double w, double h, RenderState *rs) {
+    bool show_clock = rs->mode == MODE_ZEN;
     const double pad = 16.0;
     double ix = x + pad, iy = y + 12, iw = w - pad * 2;
     char clk[16] = "";
@@ -1259,9 +1372,7 @@ static void draw_system_bay(Gfx *g, const Palette *p, const Telemetry *tm,
 
     double sy = y + h - 38;
     if (tm->nalerts > 0) {
-        Color ac = nv_color(p, tm->worst_nv, p->warn);
-        gfx_round_rect(g, ix, sy, iw, 26, 4, ac, 0.16);
-        text_r(g, F_MICRO_MONO, ac, 1.0, ix + 10, sy + 8, iw - 20, 0, tm->alerts[0].text);
+        if (!show_clock) draw_alert_badge(g, p, tm, rs, ix, sy, iw);
     } else {
         gfx_round_rect(g, ix, sy, iw, 26, 4, p->well, 0.7);
         gfx_circle(g, ix + 14, sy + 13, 3.5, p->ok, 1.0);
@@ -1280,11 +1391,24 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
 
     gfx_clear(g, p->bg);
 
+    if (rs->alert_details && tm->nalerts > 0) {
+        if (gfx_region_begin(g)) draw_alert_details(g, p, tm, rs);
+        gfx_region_end(g);
+        return;
+    }
+
+    bool zen_alert = rs->mode == MODE_ZEN && tm->nalerts > 0;
+    if (zen_alert) {
+        /* Keep the target below the top-edge reveal zone while the pointer approaches it. */
+        double bw = fmin(320, W - 16);
+        if (gfx_region_begin(g)) draw_alert_badge(g, p, tm, rs, (W - bw) * 0.5, H - 27, bw);
+        gfx_region_end(g);
+    }
     double top_h = (rs->mode == MODE_ZEN) ? 0.0 : 36.0;
     if (top_h > 0) { if (gfx_region_begin(g)) draw_top_rail(g, p, tm, rs, W, top_h); gfx_region_end(g); }
 
     double y0 = top_h;
-    double body_h = H - y0;
+    double body_h = H - y0 - (zen_alert ? 30 : 0);
 
     /* Narrow window (for example half of a 1080p screen): two columns with only what matters,
        processor and graphics card, power (or the game) and network, memory, temperatures and
@@ -1295,9 +1419,9 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
         double r2 = floor(body_h * 0.24);
         double mem_h = 74.0;
         double r3 = body_h - r1 - r2 - mem_h;
-        { if (gfx_region_begin(g)) draw_cpu_bay(g, p, tm, 0, y0, cw, r1, false); gfx_region_end(g); }
+        { if (gfx_region_begin(g)) draw_cpu_bay(g, p, tm, 0, y0, cw, r1, rs->mode == MODE_FOCUS); gfx_region_end(g); }
         gfx_vline(g, cw, y0, y0 + r1, p->line, 1.0);
-        { if (gfx_region_begin(g)) draw_gpu_bay(g, p, tm, cw, y0, cw2, r1, false); gfx_region_end(g); }
+        { if (gfx_region_begin(g)) draw_gpu_bay(g, p, tm, cw, y0, cw2, r1, rs->mode == MODE_FOCUS); gfx_region_end(g); }
         double y2 = y0 + r1;
         gfx_hline(g, 0, W, y2, p->line, 1.0);
         if (tm->game_active) {
@@ -1314,7 +1438,7 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
         double ly = my + mem_h;
         if (r3 > 60) {
             { if (gfx_region_begin(g)) draw_thermals_bay(g, p, tm, 0, ly, cw, r3); gfx_region_end(g); }
-            gfx_vline(g, cw, ly, H, p->line, 1.0);
+            gfx_vline(g, cw, ly, ly + r3, p->line, 1.0);
             { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, cw, ly, cw2, r3); gfx_region_end(g); }
         }
         if (rs->mode == MODE_ZEN && rs->zen_reveal) {
@@ -1395,12 +1519,12 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
     double w4 = W - w1 - w2 - w3;
 
     { if (gfx_region_begin(g)) draw_thermals_bay(g, p, tm, 0, ly, w1, lower_h); gfx_region_end(g); }
-    gfx_vline(g, w1, ly, H, p->line, 1.0);
+    gfx_vline(g, w1, ly, ly + lower_h, p->line, 1.0);
     { if (gfx_region_begin(g)) draw_disks_bay(g, p, tm, w1, ly, w2, lower_h); gfx_region_end(g); }
-    gfx_vline(g, w1 + w2, ly, H, p->line, 1.0);
+    gfx_vline(g, w1 + w2, ly, ly + lower_h, p->line, 1.0);
     { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, w1 + w2, ly, w3, lower_h); gfx_region_end(g); }
-    gfx_vline(g, w1 + w2 + w3, ly, H, p->line, 1.0);
-    { if (gfx_region_begin(g)) draw_system_bay(g, p, tm, w1 + w2 + w3, ly, w4, lower_h, rs->mode == MODE_ZEN); gfx_region_end(g); }
+    gfx_vline(g, w1 + w2 + w3, ly, ly + lower_h, p->line, 1.0);
+    { if (gfx_region_begin(g)) draw_system_bay(g, p, tm, w1 + w2 + w3, ly, w4, lower_h, rs); gfx_region_end(g); }
 
     /* In Zen mode, hovering the top edge (or right-clicking) overlays the full command rail */
     if (rs->mode == MODE_ZEN && rs->zen_reveal) {

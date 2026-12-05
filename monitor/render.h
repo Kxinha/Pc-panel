@@ -22,7 +22,9 @@ typedef enum {
     ACT_PREV_THEME,
     ACT_TOGGLE_WHITE,
     ACT_TOGGLE_FS,
-    ACT_NEXT_OUTPUT
+    ACT_NEXT_OUTPUT,
+    ACT_TOGGLE_ALERTS,
+    ACT_NEXT_ALERT_PAGE
 } ClickAction;
 
 typedef struct {
@@ -35,6 +37,8 @@ typedef struct {
     int theme;
     bool fullscreen;
     bool zen_reveal;
+    bool alert_details;
+    int alert_page;
     int noutputs;
     char output_label[32];
     int nzones;

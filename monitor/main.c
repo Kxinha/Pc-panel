@@ -321,7 +321,18 @@ static struct wl_output *resolve_output(App *app) {
 }
 
 static void apply_action(App *app, ClickAction act) {
+    if (act == ACT_MODE_MONOLITH || act == ACT_MODE_FOCUS || act == ACT_MODE_ZEN)
+        app->rs.alert_details = false;
     switch (act) {
+        case ACT_TOGGLE_ALERTS:
+            app->rs.alert_details = !app->rs.alert_details && app->tm.nalerts > 0;
+            app->rs.alert_page = 0;
+            app->dirty = true;
+            break;
+        case ACT_NEXT_ALERT_PAGE:
+            app->rs.alert_page++;
+            app->dirty = true;
+            break;
         case ACT_MODE_MONOLITH: app->rs.mode = MODE_MONOLITH; app->rs.zen_reveal = false; app->dirty = true; save_config(app); break;
         case ACT_MODE_FOCUS:    app->rs.mode = MODE_FOCUS;    app->rs.zen_reveal = false; app->dirty = true; save_config(app); break;
         case ACT_MODE_ZEN:      app->rs.mode = MODE_ZEN;      app->rs.zen_reveal = false; app->dirty = true; save_config(app); break;
@@ -413,8 +424,10 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t tm, u
         case XKB_KEY_w: case XKB_KEY_W: apply_action(app, ACT_TOGGLE_WHITE); break;
         case XKB_KEY_m: case XKB_KEY_M: apply_action(app, ACT_NEXT_OUTPUT); break;
         case XKB_KEY_f: case XKB_KEY_F: case XKB_KEY_F11: apply_action(app, ACT_TOGGLE_FS); break;
+        case XKB_KEY_a: case XKB_KEY_A: apply_action(app, ACT_TOGGLE_ALERTS); break;
         case XKB_KEY_Escape:
-            if (app->rs.fullscreen) apply_action(app, ACT_TOGGLE_FS);
+            if (app->rs.alert_details) apply_action(app, ACT_TOGGLE_ALERTS);
+            else if (app->rs.fullscreen) apply_action(app, ACT_TOGGLE_FS);
             else app->closed = true;
             break;
         case XKB_KEY_q: case XKB_KEY_Q:
@@ -665,7 +678,7 @@ int main(int argc, char **argv) {
                    "Usage: pc-panel-monitor [--fullscreen|-f] [--windowed|-w] [--output NAME|N]\n"
                    "                        [--theme 0..9] [--mode 0..2] [--no-gpu|--eco] [--toggle]\n"
                    "                        [--demo] [--gaming] [--screenshot FILE.ppm] [--version]\n"
-                   "Keys:  1=Monolith  2=Focus  3=Zen  T=Theme  M=Next Monitor  F/F11=Fullscreen  Q/Esc=Quit\n",
+                   "Keys:  1=Monolith  2=Focus  3=Zen  A=Alerts  T=Theme  M=Next Monitor  F/F11=Fullscreen  Q/Esc=Quit\n",
                    VERSION);
             return 0;
         }
@@ -822,6 +835,7 @@ int main(int argc, char **argv) {
                 app.tm.t = (double)time(NULL);
             } else {
                 data_sample(&app.tm);
+                if (!app.tm.nalerts) app.rs.alert_details = false;
                 /* Own footprint and draw time change every frame; show them once a minute
                    so those two numbers alone never force a redraw */
                 if (ticks == 1 || mono_ms() - t_self >= 60000.0) {

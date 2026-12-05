@@ -1,3 +1,13 @@
+## 0.10.0: RAM, swap file and alert details
+
+- The monitor shows the highest-severity alert first. Click it to inspect every active
+  reading, its threshold and how long it has met that threshold.
+- RAM alerts start at 82%, rise to high at 88% and become critical at 94%. Any space used
+  in a regular swap file raises a warning, including on machines that also use zram.
+- Focus shows the thermal margin for the CPU and GPU. Zen keeps a compact active alert visible.
+  The alert details also work in a half-screen window.
+- Checks run at the existing sampling interval, with no additional service or timer.
+
 ## 0.9.2: cleaner text, checked code
 
 - **Nothing cut off on a narrow window.** The graphics card fan shows its percentage when the
