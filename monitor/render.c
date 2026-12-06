@@ -1264,6 +1264,12 @@ static void draw_thermals_bay(Gfx *g, const Palette *p, const Telemetry *tm,
 static void draw_one_disk_body(Gfx *g, const Palette *p, const DiskItem *d,
                           double dx, double dy, double dw, double item_h, bool sep) {
     Color col = nv_color(p, d->nv, p->cpu);
+    if (d->io_nv >= 1) {
+        /* Tinted row with a level colored edge, readable on light and dark themes */
+        Color ac = nv_color(p, d->io_nv, p->warn);
+        gfx_rect(g, dx - 8, dy - 5, dw + 14, item_h - 4, ac, p->light ? 0.14 : 0.12);
+        gfx_rect(g, dx - 11, dy - 5, 3, item_h - 4, ac, 1.0);
+    }
     char fb[20], tb[20], cap[48];
     fmt_bytes_short(d->free_b, fb, sizeof(fb));
     fmt_bytes_short(d->total_b, tb, sizeof(tb));
@@ -1275,12 +1281,27 @@ static void draw_one_disk_body(Gfx *g, const Palette *p, const DiskItem *d,
     draw_bar(g, p, dx, dy + 21, dw, 5.0, d->used_pct, col, 90.0);
 
     char det[128] = "";
-    int off = 0;
-    if (d->smart_pct >= 0) off += snprintf(det + off, sizeof(det) - (size_t)off, "SMART %d%%  ·  ", d->smart_pct);
-    if (d->temp_c > 0) off += snprintf(det + off, sizeof(det) - (size_t)off, "%.0f°C  ·  ", d->temp_c);
-    snprintf(det + off, sizeof(det) - (size_t)off, "R/W %.1f/%.1f MB/s  ·  %.0f%% busy",
-             d->read_mbs, d->write_mbs, d->busy_pct);
-    text_r(g, F_MICRO_MONO, p->muted, 0.95, dx, dy + 32, dw, 0, det);
+    if (d->io_nv >= 1) {
+        /* Saturated: a filled badge in the alert color with the busy share and the request
+           time, the speed stays next to it so a slow 100 % is obvious */
+        Color ac = nv_color(p, d->io_nv, p->warn);
+        char badge[48];
+        if (d->wait_ms >= 10) snprintf(badge, sizeof(badge), "BUSY %.0f%% · %.0f ms", d->busy_avg, d->wait_ms);
+        else snprintf(badge, sizeof(badge), "BUSY %.0f%%", d->busy_avg);
+        double bw = gfx_text_width(F_MICRO, badge) + 14;
+        if (bw > dw) bw = dw;
+        gfx_round_rect(g, dx + dw - bw, dy + 30, bw, 16, 3, ac, 1.0);
+        text_r(g, F_MICRO, p->light ? p->ink : (Color){10, 12, 14}, 1.0, dx + dw - bw, dy + 32, bw, 1, badge);
+        snprintf(det, sizeof(det), "R/W %.1f/%.1f MB/s", d->read_mbs, d->write_mbs);
+        text_r(g, F_MICRO_MONO, ac, 1.0, dx, dy + 32, dw - bw - 8, 0, det);
+    } else {
+        int off = 0;
+        if (d->smart_pct >= 0) off += snprintf(det + off, sizeof(det) - (size_t)off, "SMART %d%%  ·  ", d->smart_pct);
+        if (d->temp_c > 0) off += snprintf(det + off, sizeof(det) - (size_t)off, "%.0f°C  ·  ", d->temp_c);
+        snprintf(det + off, sizeof(det) - (size_t)off, "R/W %.1f/%.1f MB/s  ·  %.0f%% busy",
+                 d->read_mbs, d->write_mbs, d->busy_pct);
+        text_r(g, F_MICRO_MONO, p->muted, 0.95, dx, dy + 32, dw, 0, det);
+    }
 
     if (sep) gfx_hline(g, dx, dx + dw, dy + item_h - 8, p->grid, 0.8);
 }
@@ -1291,7 +1312,19 @@ static void draw_disks_bay(Gfx *g, const Palette *p, const Telemetry *tm,
                            double x, double y, double w, double h) {
     const double pad = 16.0;
     double ix = x + pad, iy = y + 12, iw = w - pad * 2;
-    draw_bay_header(g, p, ix, iy, iw, p->cpu, "STORAGE & IO", NULL, NULL, 0);
+    if (tm->nv_io >= 1) {
+        /* Header badge: the saturated disk, or the whole PC waiting on storage. The program
+           moving the most data (when we can see it) goes next to the title. */
+        char st[32], who[64] = "";
+        const DiskItem *bd = tm->io_disk >= 0 && tm->io_disk < tm->ndisks ? &tm->disks[tm->io_disk] : NULL;
+        if (bd && bd->io_nv >= 1) snprintf(st, sizeof(st), "DISK %.0f%%", bd->busy_avg);
+        else snprintf(st, sizeof(st), "PC WAITS %.0f%%", tm->io_psi);
+        if (tm->io_top_name[0] && tm->io_top_mbs >= 0.05)
+            snprintf(who, sizeof(who), "%.30s %.1f MB/s", tm->io_top_name, tm->io_top_mbs);
+        draw_bay_header(g, p, ix, iy, iw, p->cpu, "STORAGE & IO", who, st, tm->nv_io);
+    } else {
+        draw_bay_header(g, p, ix, iy, iw, p->cpu, "STORAGE & IO", NULL, NULL, 0);
+    }
 
     double ry = iy + 28;
     double avail_h = y + h - ry - 4;
@@ -1472,7 +1505,10 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
         if (r3 > 60) {
             { if (gfx_region_begin(g)) draw_thermals_bay(g, p, tm, 0, ly, cw, r3); gfx_region_end(g); }
             gfx_vline(g, cw, ly, ly + r3, p->line, 1.0);
-            { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, cw, ly, cw2, r3); gfx_region_end(g); }
+            /* Disks are hidden on a narrow window, unless one is saturated: then they take the
+               place of the program list until it calms down */
+            if (tm->nv_io >= 1) { if (gfx_region_begin(g)) draw_disks_bay(g, p, tm, cw, ly, cw2, r3); gfx_region_end(g); }
+            else { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, cw, ly, cw2, r3); gfx_region_end(g); }
         }
         if (rs->mode == MODE_ZEN && rs->zen_reveal) {
             { if (gfx_region_begin(g)) draw_top_rail(g, p, tm, rs, W, 36.0); gfx_region_end(g); }

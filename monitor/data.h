@@ -18,7 +18,7 @@
 
 typedef enum {
     ALERT_CPU_TEMP, ALERT_CPU_LOAD, ALERT_GPU_TEMP, ALERT_VRAM, ALERT_RAM,
-    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, MAX_ALERTS
+    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, ALERT_DISK_BUSY, ALERT_IO_STALL, MAX_ALERTS
 } AlertKind;
 
 typedef struct {
@@ -67,9 +67,12 @@ typedef struct {
     double temp_c; /* <=0 if none */
     double read_mbs;
     double write_mbs;
-    double busy_pct;
+    double busy_pct;   /* last second */
+    double busy_avg;   /* last 5 seconds, what the alert uses */
+    double wait_ms;    /* average time a request took over the last 5 seconds */
     double years; /* <=0 if none */
-    int nv;
+    int nv;            /* free space level */
+    int io_nv;         /* saturation level, set by data_evaluate_alerts */
 } DiskItem;
 
 typedef struct {
@@ -201,6 +204,11 @@ typedef struct {
     FanItem fans[MAX_FANS];
     int ndisks;
     DiskItem disks[MAX_DISKS];
+    double io_psi;          /* % of time every task waited on storage (PSI io full avg10) */
+    int nv_io;              /* worst of the disk and storage wait alerts */
+    int io_disk;            /* index of the busiest disk, -1 if none */
+    char io_top_name[40];   /* program reading or writing the most while a disk is saturated */
+    double io_top_mbs;
     int nprog_ram, nprog_cpu, nprog_vram;
     ProgItem prog_ram[MAX_PROGS];
     ProgItem prog_cpu[MAX_PROGS];

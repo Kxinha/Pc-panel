@@ -84,5 +84,39 @@ int main(void) {
     tm.swap_file_kb = NAN;
     sample(&tm, 135);
     assert(tm.nalerts == 0);
+
+    /* Storage: busy share over 5 s, request time, and the whole PC waiting on disk */
+    tm.ndisks = 2;
+    snprintf(tm.disks[0].name, sizeof(tm.disks[0].name), "System /");
+    snprintf(tm.disks[1].name, sizeof(tm.disks[1].name), "Data");
+    tm.disks[0].busy_avg = 89.9;
+    sample(&tm, 140);
+    assert(tm.nalerts == 0 && tm.nv_io == 0 && tm.disks[0].io_nv == 0);
+    tm.disks[0].busy_avg = 90;
+    sample(&tm, 141);
+    assert(tm.nalerts == 1 && tm.nv_io == 1 && tm.disks[0].io_nv == 1 && tm.io_disk == 0);
+    assert(strcmp(tm.alerts[0].text, "Disk 90% busy · System /") == 0);
+    tm.disks[1].busy_avg = 100;
+    tm.disks[1].wait_ms = 99;
+    sample(&tm, 142);
+    assert(tm.nalerts == 1 && tm.alerts[0].nv == 2 && tm.io_disk == 1 && tm.disks[0].io_nv == 1);
+    assert(strcmp(tm.alerts[0].text, "Disk 100% busy · 99 ms · Data") == 0);
+    tm.disks[1].wait_ms = 633;
+    tm.io_psi = 41;
+    sample(&tm, 143);
+    assert(tm.nalerts == 2 && tm.alerts[0].nv == 3 && tm.nv_io == 3);
+    assert(strcmp(tm.alerts[0].limit, ">= 98% busy + 100 ms wait") == 0);
+    assert(find(&tm, "PC waiting on disk 41%")->nv == 2);
+    tm.disks[0].busy_avg = tm.disks[1].busy_avg = 3;
+    tm.io_psi = 9.9;
+    sample(&tm, 150);
+    assert(tm.nalerts == 0 && tm.nv_io == 0);
+    tm.io_psi = 50;
+    sample(&tm, 151);
+    assert(tm.nalerts == 1 && tm.alerts[0].nv == 3 && tm.nv_io == 3);
+    tm.io_psi = 0;
+    tm.ndisks = 0;
+    sample(&tm, 152);
+    assert(tm.nalerts == 0 && tm.io_disk == -1);
     puts("Alert ordering, limits, elapsed times and recovery passed");
 }
