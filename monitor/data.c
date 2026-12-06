@@ -13,12 +13,16 @@
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,10 +58,11 @@ static bool read_file_ll(const char *path, long long *out) {
 }
 
 /* Hot files stay open: a re-read is one pread() instead of open+read+close.
-   sysfs and /proc regenerate the text on every read from offset 0. */
+   sysfs and /proc regenerate the text on every read from offset 0.
+   Each reader thread keeps its own table, so no lock is needed. */
 typedef struct { uint64_t key; int fd; } HotFd;
-static HotFd g_hot[128];
-static int g_nhot;
+static __thread HotFd g_hot[96];
+static __thread int g_nhot;
 
 static uint64_t path_key(const char *p) {
     uint64_t h = 1469598103934665603ULL;
@@ -237,6 +242,8 @@ typedef struct {
     bool is_cpu;
     bool is_nvme;
     int slow;           /* 1 = DDR5 SPD over I2C (once a minute), 2 = Super I/O chip, read with the fans */
+    bool bg;            /* read by the background thread: the read can sleep (NVMe admin command, I2C, EC) */
+    double t_read;      /* background thread: last read */
     bool has_last;
     double last_c;
     char dev_hint[32];
@@ -253,7 +260,7 @@ typedef struct {
     char name[48];
     char mount[128];
     char bdev[32];      /* e.g., nvme0n1, sda */
-    char temp_path[256];
+    int temp_idx;       /* index in g_st.temps, -1 if none */
     unsigned long long prev_rsec, prev_wsec, prev_ioticks;
     bool has_prev;
     double total_b, free_b;
@@ -308,8 +315,11 @@ static struct {
     uint16_t ping_seq;
     unsigned long long prev_rx, prev_tx;
     bool has_net_prev;
-    double ping_hist[30];
+    double ping_hist[60];             /* last 60 s of internet pings: loss and jitter */
     int ping_n, ping_idx;
+    /* Pings are sent at one tick and their replies collected until the next one, so a
+       slow reply never holds anything up and the kernel receive time gives the real RTT */
+    struct { uint32_t ip; uint16_t seq; bool sent, got; struct timespec ts; double rtt; } ping[2];
 
     /* Power session stats */
     double pot_ema;
@@ -326,10 +336,42 @@ static struct {
     double game_start_mono;
 
     /* Slow readings and when they last ran */
-    bool fast;                    /* a game runs: slow readings come sooner */
-    double t_gpu_slow, t_fans, t_procs, t_space, t_slow_temp, t_headset;
+    bool fast;                    /* a game runs (background thread) */
+    double t_gpu_slow, t_gpu_fan, t_gpu_procs, t_fans, t_procs, t_space, t_headset;
     char net_rx_path[96], net_tx_path[96];
 } g_st;
+
+/* What the background thread hands to the 1 s reader. Guarded by g_mx, as are the
+   cached values in TempSrc (bg ones), FanSrc and DiskSrc space. */
+typedef struct {
+    bool valid;
+    double t_mono;              /* when the background thread last finished a pass */
+    double t_procs;             /* when the process list was last walked */
+    bool gpu_ok;
+    double gpu_uso, gpu_temp, gpu_w, gpu_w_max, vram_mib, vram_tot_mib, gpu_max_c;
+    int gpu_fan_pct, gpu_rpm, gpu_mhz, gpu_enc, pcie_gen, pcie_w, fr_temp, fr_hw, fr_pwr;
+    int nprog_ram, nprog_cpu, nprog_vram;
+    ProgItem prog_ram[MAX_PROGS], prog_cpu[MAX_PROGS], prog_vram[MAX_PROGS];
+    bool game_active;
+    char game_name[64];
+    double game_start_mono;
+    bool hs_ok, hs_charging;
+    int hs_pct;
+    char hs_name[32];
+} SlowPart;
+
+static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+static SlowPart g_slow;
+static double g_cpu_uso_shared;             /* for the game bottleneck, under g_mx */
+
+static struct {
+    bool running;
+    int stop_fd, notify_fd;
+    pthread_t fast_th, slow_th;
+    Telemetry *pub;                          /* last published sample, under g_mx */
+    Telemetry *work;                         /* 1 s reader's own sample */
+    Telemetry *bgt;                          /* background thread scratch */
+} g_th = { .stop_fd = -1, .notify_fd = -1 };
 
 /* ---------------- Hardware Discovery (Runs Once at Startup) ---------------- */
 
@@ -405,8 +447,16 @@ static void add_temp_src(const char *label, const char *path, double lim, bool i
     if (g_st.ntemps >= MAX_TEMPS - 1) return; /* leave 1 slot for GPU */
     long long v = 0;
     if (!read_file_ll(path, &v) || v < 5000 || v > 150000) return;
+    double t0 = mono_sec();           /* time a second read: the first one may be cold */
+    read_file_ll(path, &v);
+    double took = mono_sec() - t0;
     TempSrc *t = &g_st.temps[g_st.ntemps++];
     memset(t, 0, sizeof(*t));
+    /* A sensor that answers in more than 0.3 ms is waiting on hardware (an NVMe admin
+       command takes ~2.3 ms, an I2C or embedded controller read more, and much more under
+       heavy disk or bus load). Those are read by the background thread so they can never
+       hold up the 1 s readings or the window. */
+    t->bg = is_nvme || took > 0.0003;
     snprintf(t->label, sizeof(t->label), "%.47s", label);
     snprintf(t->path, sizeof(t->path), "%.255s", path);
     t->lim = lim;
@@ -510,11 +560,17 @@ static void discover_hwmon(void) {
     for (int i = 0; i < nnvme; i++) add_temp_src(nvmes[i].label, nvmes[i].path, 75.0, false, true, nvmes[i].bdev);
     if (board_path[0]) {
         add_temp_src("Board", board_path, 75.0, false, false, NULL);
-        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "Board") == 0) g_st.temps[g_st.ntemps - 1].slow = 2;
+        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "Board") == 0) {
+            g_st.temps[g_st.ntemps - 1].slow = 2;
+            g_st.temps[g_st.ntemps - 1].bg = true;
+        }
     }
     if (ddr_path[0]) {
         add_temp_src("DDR5", ddr_path, 65.0, false, false, NULL);
-        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "DDR5") == 0) g_st.temps[g_st.ntemps - 1].slow = 1;
+        if (g_st.ntemps > 0 && strcmp(g_st.temps[g_st.ntemps - 1].label, "DDR5") == 0) {
+            g_st.temps[g_st.ntemps - 1].slow = 1;
+            g_st.temps[g_st.ntemps - 1].bg = true;
+        }
     }
 }
 
@@ -575,6 +631,7 @@ static void discover_disks(void) {
         memset(ds, 0, sizeof(*ds));
         snprintf(ds->mount, sizeof(ds->mount), "%.127s", umnt);
         snprintf(ds->bdev, sizeof(ds->bdev), "%.31s", bdev);
+        ds->temp_idx = -1;
         if (strcmp(umnt, "/") == 0) {
             snprintf(ds->name, sizeof(ds->name), "System /");
         } else {
@@ -585,8 +642,7 @@ static void discover_disks(void) {
         for (int t = 0; t < g_st.ntemps; t++) {
             if (g_st.temps[t].is_nvme && g_st.temps[t].dev_hint[0] &&
                 strcmp(g_st.temps[t].dev_hint, bdev) == 0) {
-                memcpy(ds->temp_path, g_st.temps[t].path, sizeof(ds->temp_path));
-                ds->temp_path[sizeof(ds->temp_path) - 1] = 0;
+                ds->temp_idx = t;
                 if (strcmp(umnt, "/") == 0) snprintf(g_st.temps[t].label, sizeof(g_st.temps[t].label), "NVMe /");
                 break;
             }
@@ -634,6 +690,10 @@ static void discover_network(Telemetry *tm) {
     }
 
     g_st.icmp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
+    if (g_st.icmp_fd >= 0) {
+        int on = 1;
+        (void)setsockopt(g_st.icmp_fd, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof(on));
+    }
 }
 
 static void discover_amd_gpu_fallback(Telemetry *tm) {
@@ -713,51 +773,87 @@ static uint16_t icmp_cksum(const void *data, size_t len) {
     return (uint16_t)~sum;
 }
 
-static double icmp_ping_ip(uint32_t ip_netorder, int timeout_ms) {
-    if (g_st.icmp_fd < 0 || ip_netorder == 0) return NAN;
-    /* Drain any stale replies */
-    char drain[128];
-    while (recv(g_st.icmp_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+/* Pings never wait: one round goes out at each tick and is read at the next one. The
+   socket stamps each reply with the kernel receive time (SO_TIMESTAMPNS), so the RTT stays
+   right even when this process runs late under heavy load. No reply within the tick
+   (1 s) counts as lost. */
+static void ping_collect(void) {
+    if (g_st.icmp_fd < 0) return;
+    for (;;) {
+        unsigned char rbuf[128];
+        union { char buf[CMSG_SPACE(sizeof(struct timespec)) + 64]; struct cmsghdr align; } cb;
+        struct sockaddr_in src;
+        struct iovec iov = { rbuf, sizeof(rbuf) };
+        struct msghdr mh = { .msg_name = &src, .msg_namelen = sizeof(src), .msg_iov = &iov, .msg_iovlen = 1,
+                             .msg_control = cb.buf, .msg_controllen = sizeof(cb.buf) };
+        ssize_t n = recvmsg(g_st.icmp_fd, &mh, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n < (ssize_t)sizeof(struct icmphdr)) continue;
+        const struct icmphdr *rh = (const struct icmphdr *)rbuf;
+        if (rh->type != ICMP_ECHOREPLY) continue;
+        struct timespec rx;
+        bool stamped = false;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS) {
+                memcpy(&rx, CMSG_DATA(c), sizeof(rx));
+                stamped = true;
+            }
+        }
+        if (!stamped) clock_gettime(CLOCK_REALTIME, &rx);
+        uint16_t seq = ntohs(rh->un.echo.sequence);
+        for (int k = 0; k < 2; k++) {
+            if (!g_st.ping[k].sent || g_st.ping[k].got || g_st.ping[k].seq != seq ||
+                g_st.ping[k].ip != src.sin_addr.s_addr) continue;
+            double ms = (double)(rx.tv_sec - g_st.ping[k].ts.tv_sec) * 1000.0 +
+                        (double)(rx.tv_nsec - g_st.ping[k].ts.tv_nsec) / 1e6;
+            g_st.ping[k].rtt = ms < 0 ? 0 : ms;
+            g_st.ping[k].got = true;
+        }
+    }
+}
 
-    struct {
-        struct icmphdr hdr;
-        uint32_t magic;
-    } pkt;
+/* Result of the round sent at the previous tick: ms, -1 when lost, NaN when none was sent,
+   -2 when it is too early to tell */
+static double ping_result(int k) {
+    if (!g_st.ping[k].sent) return NAN;
+    if (g_st.ping[k].got) return g_st.ping[k].rtt;
+    /* Asked again too soon (first tick, a late tick catching up): unknown, not lost */
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    double since = (double)(now.tv_sec - g_st.ping[k].ts.tv_sec) + (double)(now.tv_nsec - g_st.ping[k].ts.tv_nsec) / 1e9;
+    return since < 0.8 ? -2.0 : -1.0;
+}
+
+static void ping_send(int k, uint32_t ip) {
+    g_st.ping[k].sent = false;
+    g_st.ping[k].got = false;
+    if (g_st.icmp_fd < 0 || ip == 0) return;
+    struct { struct icmphdr hdr; uint32_t magic; } pkt;
     memset(&pkt, 0, sizeof(pkt));
     uint16_t seq = ++g_st.ping_seq;
     pkt.hdr.type = ICMP_ECHO;
-    pkt.hdr.code = 0;
     pkt.hdr.un.echo.sequence = htons(seq);
     pkt.magic = htonl(0x5043504Eu);
     pkt.hdr.checksum = icmp_cksum(&pkt, sizeof(pkt));
-
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
-    dst.sin_addr.s_addr = ip_netorder;
+    dst.sin_addr.s_addr = ip;
+    clock_gettime(CLOCK_REALTIME, &g_st.ping[k].ts);
+    if (sendto(g_st.icmp_fd, &pkt, sizeof(pkt), MSG_DONTWAIT, (struct sockaddr *)&dst, sizeof(dst)) < 0) return;
+    g_st.ping[k].ip = ip;
+    g_st.ping[k].seq = seq;
+    g_st.ping[k].sent = true;
+}
 
-    double t0 = mono_sec();
-    if (sendto(g_st.icmp_fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0)
-        return NAN;
-
-    double deadline = t0 + timeout_ms * 0.001;
-    while (true) {
-        double rem = (deadline - mono_sec()) * 1000.0;
-        if (rem <= 0) return -1.0; /* timeout / lost */
-        struct pollfd pfd = { .fd = g_st.icmp_fd, .events = POLLIN };
-        int r = poll(&pfd, 1, (int)ceil(rem));
-        if (r <= 0) return -1.0;
-        unsigned char rbuf[128];
-        struct sockaddr_in src;
-        socklen_t slen = sizeof(src);
-        ssize_t n = recvfrom(g_st.icmp_fd, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&src, &slen);
-        if (n >= (ssize_t)sizeof(struct icmphdr) && src.sin_addr.s_addr == ip_netorder) {
-            const struct icmphdr *rh = (const struct icmphdr *)rbuf;
-            if (rh->type == ICMP_ECHOREPLY && ntohs(rh->un.echo.sequence) == seq) {
-                return (mono_sec() - t0) * 1000.0;
-            }
-        }
-    }
+static void ping_round(void) {
+    struct in_addr cf;
+    inet_pton(AF_INET, "1.1.1.1", &cf);
+    ping_send(0, g_st.gw_ip);
+    ping_send(1, cf.s_addr);
 }
 
 /* ---------------- Per-Sample Pure-C Collection (< 1 ms!) ---------------- */
@@ -909,15 +1005,18 @@ static int cmp_prog_desc(const void *a, const void *b) {
 
 static void sample_gpu(Telemetry *tm, double now) {
     if (g_nv.ok) {
-        /* NVML fan and power limit calls cost ~0.3 ms each on this driver: read them rarely */
+        /* NVML fan and power limit calls cost ~0.3 ms each on this driver: the fan every
+           5 s, power limit and PCIe link once a minute (10 s while gaming), VRAM per
+           program with the process list */
         bool slow = due(&g_st.t_gpu_slow, now, g_st.fast ? 10.0 : 60.0);
+        bool fan = due(&g_st.t_gpu_fan, now, 5.0);
+        bool vprocs = due(&g_st.t_gpu_procs, now, PROCS_PERIOD_S);
         tm->gpu_ok = true;
         nvmlUtilization_t u = {0, 0};
         if (g_nv.util && g_nv.util(g_nv.dev, &u) == 0) tm->gpu_uso = u.gpu;
         unsigned int t = 0;
         if (g_nv.temp && g_nv.temp(g_nv.dev, 0, &t) == 0) {
             tm->gpu_temp = (double)t;
-            if (tm->gpu_temp > g_st.gpu_max_c) g_st.gpu_max_c = tm->gpu_temp;
         }
         nvmlMemory_t m = {0, 0, 0};
         if (g_nv.mem && g_nv.mem(g_nv.dev, &m) == 0) {
@@ -928,8 +1027,8 @@ static void sample_gpu(Telemetry *tm, double now) {
         if (g_nv.pwr && g_nv.pwr(g_nv.dev, &mw) == 0) tm->gpu_w = mw / 1000.0;
         if (slow && g_nv.pwr_lim && g_nv.pwr_lim(g_nv.dev, &mw) == 0) tm->gpu_w_max = mw / 1000.0;
         unsigned int fp = 0;
-        if (slow && g_nv.fan_pct && g_nv.fan_pct(g_nv.dev, &fp) == 0) tm->gpu_fan_pct = (int)fp;
-        if (slow && g_nv.fan_rpm) {
+        if (fan && g_nv.fan_pct && g_nv.fan_pct(g_nv.dev, &fp) == 0) tm->gpu_fan_pct = (int)fp;
+        if (fan && g_nv.fan_rpm) {
             nvmlFanSpeedInfo_t fi = { (unsigned int)sizeof(fi) | (1u << 24), 0, 0 };
             if (g_nv.fan_rpm(g_nv.dev, &fi) == 0) tm->gpu_rpm = (int)fi.speed;
         }
@@ -949,7 +1048,7 @@ static void sample_gpu(Telemetry *tm, double now) {
         }
 
         /* Top VRAM processes: refreshed with the process list */
-        if (!slow) return;
+        if (!vprocs) return;
         tm->nprog_vram = 0;
         ProgItem agg[32];
         int nagg = 0;
@@ -996,7 +1095,6 @@ static void sample_gpu(Telemetry *tm, double now) {
         if (read_hot_ll(g_st.amd_busy_path, &v)) tm->gpu_uso = (double)v;
         if (g_st.amd_temp_path[0] && read_hot_ll(g_st.amd_temp_path, &v)) {
             tm->gpu_temp = v / 1000.0;
-            if (tm->gpu_temp > g_st.gpu_max_c) g_st.gpu_max_c = tm->gpu_temp;
         }
         if (g_st.amd_pwr_path[0] && read_hot_ll(g_st.amd_pwr_path, &v)) tm->gpu_w = v / 1e6;
         if (read_hot_ll(g_st.amd_vram_used, &v)) tm->vram_mib = v / (1024.0 * 1024.0);
@@ -1004,62 +1102,62 @@ static void sample_gpu(Telemetry *tm, double now) {
     }
 }
 
-static void sample_thermals_fans(Telemetry *tm, double now) {
-    tm->ntemps = 0;
-    bool inserted_gpu = false;
-    bool slow_temp = due(&g_st.t_slow_temp, now, 60.0);
-    /* A Super I/O read (nct6799 and friends) makes the driver refresh the whole chip
-       over the LPC bus, about 5 ms of CPU. Board temp and board fans share one refresh:
-       every 5 minutes when idle, every minute while a game runs. */
+/* Background thread: sensors that wait on hardware, and the board fans. A Super I/O read
+   (nct6799 and friends) makes the driver refresh the whole chip over the LPC bus, about
+   5 ms of CPU: board temp and board fans share one refresh, every 5 minutes when idle and
+   every minute while a game runs. NVMe drives every 5 s (each read wakes the drive with an
+   admin command), the DDR5 SPD sensor once a minute. */
+static void bg_read_sensors(double now) {
     bool fans_now = due(&g_st.t_fans, now, g_st.fast ? 60.0 : 300.0);
-    for (int i = 0; i < g_st.ntemps && tm->ntemps < MAX_TEMPS; i++) {
+    for (int i = 0; i < g_st.ntemps; i++) {
         TempSrc *s = &g_st.temps[i];
-        double c;
-        bool skip = (s->slow == 1 && !slow_temp) || (s->slow == 2 && !fans_now);
-        if (skip && s->has_last) {
-            c = s->last_c;
-        } else {
-            long long mc = 0;
-            if (!read_hot_ll(s->path, &mc)) continue;
-            c = mc / 1000.0;
-            s->last_c = c;
-            s->has_last = true;
-        }
-        if (c > s->max_seen) s->max_seen = c;
-        if (s->is_cpu) tm->cpu_temp = c;
-
-        TempItem *it = &tm->temps[tm->ntemps++];
-        snprintf(it->label, sizeof(it->label), "%.47s", s->label);
-        it->c = c;
-        it->lim = s->lim;
-        it->max24 = s->max_seen;
-        it->has_max24 = true;
-        it->nv = c >= s->lim ? 3 : c >= s->lim - 7 ? 2 : c >= s->lim - 14 ? 1 : 0;
-
-        /* Insert GPU temp immediately after CPU temp */
-        if (s->is_cpu && tm->gpu_ok && !isnan(tm->gpu_temp) && tm->ntemps < MAX_TEMPS) {
-            TempItem *gt = &tm->temps[tm->ntemps++];
-            snprintf(gt->label, sizeof(gt->label), "GPU");
-            gt->c = tm->gpu_temp;
-            gt->lim = 85.0;
-            gt->max24 = g_st.gpu_max_c;
-            gt->has_max24 = true;
-            gt->nv = gt->c >= 86 ? 3 : gt->c >= 80 ? 2 : gt->c >= 74 ? 1 : 0;
-            inserted_gpu = true;
-        }
+        if (!s->bg) continue;
+        bool go = s->slow == 2 ? fans_now : due(&s->t_read, now, s->slow == 1 ? 60.0 : 5.0);
+        if (!go) continue;
+        long long mc = 0;
+        bool ok = read_hot_ll(s->path, &mc);
+        pthread_mutex_lock(&g_mx);
+        if (ok) { s->last_c = mc / 1000.0; s->has_last = true; }
+        pthread_mutex_unlock(&g_mx);
     }
-    if (!inserted_gpu && tm->gpu_ok && !isnan(tm->gpu_temp) && tm->ntemps < MAX_TEMPS) {
-        TempItem *gt = &tm->temps[tm->ntemps++];
-        snprintf(gt->label, sizeof(gt->label), "GPU");
-        gt->c = tm->gpu_temp;
-        gt->lim = 85.0;
-        gt->max24 = g_st.gpu_max_c;
-        gt->has_max24 = true;
-        gt->nv = gt->c >= 86 ? 3 : gt->c >= 80 ? 2 : gt->c >= 74 ? 1 : 0;
+    if (!fans_now) return;
+    for (int i = 0; i < g_st.nfans; i++) {
+        FanSrc *fs = &g_st.fans[i];
+        long long rpm = 0, pwm = 0;
+        int r = read_hot_ll(fs->rpm_path, &rpm) ? (int)rpm : -1;
+        int pct = (r >= 0 && fs->pwm_path[0] && read_hot_ll(fs->pwm_path, &pwm)) ? (int)lround(pwm * 100.0 / 255.0) : -1;
+        pthread_mutex_lock(&g_mx);
+        fs->rpm = r;
+        fs->pct = pct;
+        pthread_mutex_unlock(&g_mx);
     }
+}
 
+static void temp_item(Telemetry *tm, const char *label, double c, double lim, double max24, int nv) {
+    TempItem *it = &tm->temps[tm->ntemps++];
+    snprintf(it->label, sizeof(it->label), "%.47s", label);
+    it->c = c;
+    it->lim = lim;
+    it->max24 = max24;
+    it->has_max24 = true;
+    it->nv = nv;
+}
+
+/* 1 s reader: fast sensors are read here, the others come from the background cache */
+static void sample_thermals_fans(Telemetry *tm) {
+    double val[MAX_TEMPS];
+    bool have[MAX_TEMPS];
+    for (int i = 0; i < g_st.ntemps; i++) {
+        long long mc = 0;
+        have[i] = !g_st.temps[i].bg && read_hot_ll(g_st.temps[i].path, &mc);
+        val[i] = mc / 1000.0;
+    }
+    pthread_mutex_lock(&g_mx);
+    for (int i = 0; i < g_st.ntemps; i++) {
+        if (g_st.temps[i].bg && g_st.temps[i].has_last) { have[i] = true; val[i] = g_st.temps[i].last_c; }
+    }
     tm->nfans = 0;
-    if (tm->gpu_ok && (tm->gpu_rpm > 0 || tm->gpu_fan_pct >= 0) && tm->nfans < MAX_FANS) {
+    if (tm->gpu_ok && (tm->gpu_rpm > 0 || tm->gpu_fan_pct >= 0)) {
         FanItem *fi = &tm->fans[tm->nfans++];
         snprintf(fi->label, sizeof(fi->label), "GPU Fan");
         fi->rpm = tm->gpu_rpm;
@@ -1068,16 +1166,6 @@ static void sample_thermals_fans(Telemetry *tm, double now) {
     }
     for (int i = 0; i < g_st.nfans && tm->nfans < MAX_FANS; i++) {
         FanSrc *fs = &g_st.fans[i];
-        if (fans_now) {
-            long long rpm = 0;
-            if (!read_hot_ll(fs->rpm_path, &rpm)) { fs->rpm = -1; continue; }
-            fs->rpm = (int)rpm;
-            fs->pct = -1;
-            if (fs->pwm_path[0]) {
-                long long pwm = 0;
-                if (read_hot_ll(fs->pwm_path, &pwm)) fs->pct = (int)lround(pwm * 100.0 / 255.0);
-            }
-        }
         if (fs->rpm < 0) continue;
         FanItem *fi = &tm->fans[tm->nfans++];
         snprintf(fi->label, sizeof(fi->label), "%.47s", fs->label);
@@ -1085,9 +1173,48 @@ static void sample_thermals_fans(Telemetry *tm, double now) {
         fi->pct = fs->pct;
         fi->nv = 0;
     }
+    pthread_mutex_unlock(&g_mx);
+
+    tm->ntemps = 0;
+    bool inserted_gpu = false;
+    bool gpu = tm->gpu_ok && !isnan(tm->gpu_temp);
+    if (gpu && tm->gpu_temp > g_st.gpu_max_c) g_st.gpu_max_c = tm->gpu_temp;
+    int gnv = tm->gpu_temp >= 86 ? 3 : tm->gpu_temp >= 80 ? 2 : tm->gpu_temp >= 74 ? 1 : 0;
+    for (int i = 0; i < g_st.ntemps && tm->ntemps < MAX_TEMPS; i++) {
+        if (!have[i]) continue;
+        TempSrc *s = &g_st.temps[i];
+        double c = val[i];
+        if (c > s->max_seen) s->max_seen = c;
+        if (s->is_cpu) tm->cpu_temp = c;
+        temp_item(tm, s->label, c, s->lim, s->max_seen,
+                  c >= s->lim ? 3 : c >= s->lim - 7 ? 2 : c >= s->lim - 14 ? 1 : 0);
+        /* GPU right after the CPU */
+        if (s->is_cpu && gpu && tm->ntemps < MAX_TEMPS) {
+            temp_item(tm, "GPU", tm->gpu_temp, 85.0, g_st.gpu_max_c, gnv);
+            inserted_gpu = true;
+        }
+    }
+    if (!inserted_gpu && gpu && tm->ntemps < MAX_TEMPS)
+        temp_item(tm, "GPU", tm->gpu_temp, 85.0, g_st.gpu_max_c, gnv);
 }
 
-static void sample_disks(Telemetry *tm, double dt, double now) {
+/* Background thread: free space once a minute (statvfs can wait on a busy or sleeping disk) */
+static void bg_read_space(double now) {
+    if (!due(&g_st.t_space, now, 60.0)) return;
+    for (int i = 0; i < g_st.ndisks; i++) {
+        struct statvfs sv;
+        bool ok = statvfs(g_st.disks[i].mount, &sv) == 0;
+        pthread_mutex_lock(&g_mx);
+        g_st.disks[i].has_space = ok;
+        if (ok) {
+            g_st.disks[i].total_b = (double)sv.f_blocks * (double)sv.f_frsize;
+            g_st.disks[i].free_b  = (double)sv.f_bavail * (double)sv.f_frsize;
+        }
+        pthread_mutex_unlock(&g_mx);
+    }
+}
+
+static void sample_disks(Telemetry *tm, double dt) {
     /* Read /proc/diskstats once for all disks */
     typedef struct { char name[32]; unsigned long long rsec, wsec, iot; } DStat;
     DStat ds_arr[32];
@@ -1131,30 +1258,25 @@ static void sample_disks(Telemetry *tm, double dt, double now) {
         }
     }
 
-    bool space_now = due(&g_st.t_space, now, 60.0);
     tm->ndisks = 0;
     for (int i = 0; i < g_st.ndisks && tm->ndisks < MAX_DISKS; i++) {
         DiskSrc *src = &g_st.disks[i];
-        if (space_now || !src->has_space) {
-            struct statvfs sv;
-            if (statvfs(src->mount, &sv) != 0) { src->has_space = false; continue; }
-            src->total_b = (double)sv.f_blocks * (double)sv.f_frsize;
-            src->free_b  = (double)sv.f_bavail * (double)sv.f_frsize;
-            src->has_space = true;
-        }
+        pthread_mutex_lock(&g_mx);
+        bool has = src->has_space;
+        double total_b = src->total_b, free_b = src->free_b;
+        double temp_c = (src->temp_idx >= 0 && g_st.temps[src->temp_idx].has_last) ? g_st.temps[src->temp_idx].last_c : 0;
+        pthread_mutex_unlock(&g_mx);
+        if (!has) continue;
         DiskItem *d = &tm->disks[tm->ndisks++];
         memset(d, 0, sizeof(*d));
         snprintf(d->name, sizeof(d->name), "%.47s", src->name);
-        d->total_b = src->total_b;
-        d->free_b  = src->free_b;
+        d->total_b = total_b;
+        d->free_b  = free_b;
         d->used_pct = d->total_b > 0 ? 100.0 * (d->total_b - d->free_b) / d->total_b : 0;
         d->smart_pct = -1;
         d->nv = d->used_pct >= 95 ? 3 : d->used_pct >= 90 ? 2 : d->used_pct >= 84 ? 1 : 0;
 
-        if (src->temp_path[0]) {
-            long long mc = 0;
-            if (read_hot_ll(src->temp_path, &mc)) d->temp_c = mc / 1000.0;
-        }
+        d->temp_c = temp_c;
         for (int j = 0; j < nds; j++) {
             if (strcmp(ds_arr[j].name, src->bdev) == 0) {
                 if (src->has_prev && dt > 0.1) {
@@ -1189,17 +1311,19 @@ static void sample_net(Telemetry *tm, double dt) {
         g_st.has_net_prev = true;
     }
 
-    /* Native unprivileged ICMP pings (fast caps so input never stalls) */
-    tm->net_gw = icmp_ping_ip(g_st.gw_ip, 15);
-    struct in_addr cf;
-    inet_pton(AF_INET, "1.1.1.1", &cf);
-    double p = icmp_ping_ip(cf.s_addr, 35);
+    /* Replies to the round sent at the previous tick, then the next round */
+    ping_collect();
+    double gw = ping_result(0);
+    double p = ping_result(1);
+    ping_round();
+    if (gw != -2.0) tm->net_gw = gw;
+    if (p == -2.0) return;            /* keep the last reading, add nothing to the stats */
     tm->net_ping = p;
 
     if (!isnan(p)) {
         g_st.ping_hist[g_st.ping_idx] = p;
-        g_st.ping_idx = (g_st.ping_idx + 1) % 30;
-        if (g_st.ping_n < 30) g_st.ping_n++;
+        g_st.ping_idx = (g_st.ping_idx + 1) % 60;
+        if (g_st.ping_n < 60) g_st.ping_n++;
 
         int lost = 0;
         double prev_g = -1, jit_sum = 0;
@@ -1232,9 +1356,10 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
         pid_t pid = (pid_t)atoi(de->d_name);
         if (pid <= 2) continue;
 
+        /* Relative to the open /proc: no lookup of "/proc" for each of the ~400 files */
         char sp[64], buf[512];
-        snprintf(sp, sizeof(sp), "/proc/%d/stat", pid);
-        int fd = open(sp, O_RDONLY | O_CLOEXEC);
+        snprintf(sp, sizeof(sp), "%d/stat", pid);
+        int fd = openat(dirfd(d), sp, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
@@ -1272,8 +1397,12 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
            Private is never above RSS, so small processes skip this second read. */
         long priv_pages = rss_pages;
         char mp[64], mbuf[96];
-        snprintf(mp, sizeof(mp), "/proc/%d/statm", pid);
-        if ((double)rss_pages * (double)g_st.page_kb >= 24576.0 && read_file_str(mp, mbuf, sizeof(mbuf))) {
+        snprintf(mp, sizeof(mp), "%d/statm", pid);
+        int mfd = (double)rss_pages * (double)g_st.page_kb >= 24576.0 ? openat(dirfd(d), mp, O_RDONLY | O_CLOEXEC) : -1;
+        ssize_t mn = mfd >= 0 ? read(mfd, mbuf, sizeof(mbuf) - 1) : -1;
+        if (mfd >= 0) close(mfd);
+        if (mn > 0) {
+            mbuf[mn] = 0;
             long sz_p = 0, rs_p = 0, sh_p = 0;
             if (sscanf(mbuf, "%ld %ld %ld", &sz_p, &rs_p, &sh_p) == 3 && rs_p >= sh_p) {
                 priv_pages = rs_p - sh_p;
@@ -1365,9 +1494,6 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
         tm->game_active = true;
         snprintf(tm->game_name, sizeof(tm->game_name), "%.63s", g_st.game_name);
         tm->game_dur = now_mono - g_st.game_start_mono;
-        if (tm->gpu_uso >= 92) snprintf(tm->garg_type, sizeof(tm->garg_type), "gpu");
-        else if (tm->cpu_uso >= 80) { snprintf(tm->garg_type, sizeof(tm->garg_type), "cpu"); snprintf(tm->garg_thread, sizeof(tm->garg_thread), "CPU"); tm->garg_pct = (int)tm->cpu_uso; }
-        else snprintf(tm->garg_type, sizeof(tm->garg_type), "equilibrado");
     } else {
         tm->game_active = false;
         tm->has_fps = false;
@@ -1498,8 +1624,95 @@ void data_evaluate_alerts(Telemetry *tm) {
     tm->worst_nv = tm->nalerts ? tm->alerts[0].nv : 0;
 }
 
-void data_sample(Telemetry *tm) {
-    if (!g_st.inited) data_init(tm, true);
+/* ---------------- Background thread pass ---------------- */
+
+/* Everything that can wait on hardware or on other processes: NVIDIA (NVML), the process
+   walk (reading another process can wait on its memory lock when RAM is short), sensors
+   that sleep, free space and the headset. Results go to g_slow under g_mx. */
+static void bg_pass(Telemetry *bt, double now, bool force_procs) {
+    pthread_mutex_lock(&g_mx);
+    bt->cpu_uso = g_cpu_uso_shared;
+    pthread_mutex_unlock(&g_mx);
+    g_st.fast = bt->game_active;
+
+    sample_gpu(bt, now);
+    bg_read_sensors(now);
+    bg_read_space(now);
+    sample_headset(bt, now);
+    /* Walking every process is the most expensive reading (~2 ms of CPU for 400
+       processes): every PROCS_PERIOD_S. CPU % per program is the average over that window. */
+    static double last_scan;
+    bool walked = false;
+    bool go = due(&g_st.t_procs, now, PROCS_PERIOD_S);
+    if (force_procs) { go = true; g_st.t_procs = now; }
+    if (go) {
+        double sdt = last_scan > 0 ? now - last_scan : 0.0;
+        last_scan = now;
+        sample_procs_and_game(bt, sdt, now);
+        walked = true;
+    }
+
+    pthread_mutex_lock(&g_mx);
+    SlowPart *o = &g_slow;
+    o->valid = true;
+    o->t_mono = mono_sec();
+    if (walked) o->t_procs = now;
+    o->gpu_ok = bt->gpu_ok;
+    o->gpu_uso = bt->gpu_uso; o->gpu_temp = bt->gpu_temp; o->gpu_w = bt->gpu_w; o->gpu_w_max = bt->gpu_w_max;
+    o->vram_mib = bt->vram_mib; o->vram_tot_mib = bt->vram_tot_mib;
+    o->gpu_fan_pct = bt->gpu_fan_pct; o->gpu_rpm = bt->gpu_rpm; o->gpu_mhz = bt->gpu_mhz; o->gpu_enc = bt->gpu_enc;
+    o->pcie_gen = bt->pcie_gen; o->pcie_w = bt->pcie_w;
+    o->fr_temp = bt->fr_temp; o->fr_hw = bt->fr_hw; o->fr_pwr = bt->fr_pwr;
+    o->nprog_vram = bt->nprog_vram; memcpy(o->prog_vram, bt->prog_vram, sizeof(o->prog_vram));
+    o->nprog_ram = bt->nprog_ram; memcpy(o->prog_ram, bt->prog_ram, sizeof(o->prog_ram));
+    o->nprog_cpu = bt->nprog_cpu; memcpy(o->prog_cpu, bt->prog_cpu, sizeof(o->prog_cpu));
+    o->game_active = bt->game_active;
+    snprintf(o->game_name, sizeof(o->game_name), "%.63s", bt->game_name);
+    o->game_start_mono = g_st.game_start_mono;
+    o->hs_ok = bt->hs_ok; o->hs_pct = bt->hs_pct; o->hs_charging = bt->hs_charging;
+    snprintf(o->hs_name, sizeof(o->hs_name), "%.31s", bt->hs_name);
+    pthread_mutex_unlock(&g_mx);
+}
+
+static void apply_slow(Telemetry *tm, double now) {
+    pthread_mutex_lock(&g_mx);
+    g_cpu_uso_shared = tm->cpu_uso;
+    const SlowPart *o = &g_slow;
+    if (o->valid) {
+        tm->gpu_ok = o->gpu_ok;
+        tm->gpu_uso = o->gpu_uso; tm->gpu_temp = o->gpu_temp; tm->gpu_w = o->gpu_w; tm->gpu_w_max = o->gpu_w_max;
+        tm->vram_mib = o->vram_mib; tm->vram_tot_mib = o->vram_tot_mib;
+        tm->gpu_fan_pct = o->gpu_fan_pct; tm->gpu_rpm = o->gpu_rpm; tm->gpu_mhz = o->gpu_mhz; tm->gpu_enc = o->gpu_enc;
+        tm->pcie_gen = o->pcie_gen; tm->pcie_w = o->pcie_w;
+        tm->fr_temp = o->fr_temp; tm->fr_hw = o->fr_hw; tm->fr_pwr = o->fr_pwr;
+        tm->nprog_vram = o->nprog_vram; memcpy(tm->prog_vram, o->prog_vram, sizeof(tm->prog_vram));
+        tm->nprog_ram = o->nprog_ram; memcpy(tm->prog_ram, o->prog_ram, sizeof(tm->prog_ram));
+        tm->nprog_cpu = o->nprog_cpu; memcpy(tm->prog_cpu, o->prog_cpu, sizeof(tm->prog_cpu));
+        tm->game_active = o->game_active;
+        snprintf(tm->game_name, sizeof(tm->game_name), "%.63s", o->game_name);
+        tm->game_dur = o->game_active ? now - o->game_start_mono : 0;
+        if (!o->game_active) tm->has_fps = false;
+        tm->hs_ok = o->hs_ok; tm->hs_pct = o->hs_pct; tm->hs_charging = o->hs_charging;
+        snprintf(tm->hs_name, sizeof(tm->hs_name), "%.31s", o->hs_name);
+        tm->bg_age = now - o->t_mono;
+        tm->procs_age = now - o->t_procs;
+    }
+    pthread_mutex_unlock(&g_mx);
+    if (tm->game_active) {
+        if (tm->gpu_uso >= 92) snprintf(tm->garg_type, sizeof(tm->garg_type), "gpu");
+        else if (tm->cpu_uso >= 80) {
+            snprintf(tm->garg_type, sizeof(tm->garg_type), "cpu");
+            snprintf(tm->garg_thread, sizeof(tm->garg_thread), "CPU");
+            tm->garg_pct = (int)tm->cpu_uso;
+        } else snprintf(tm->garg_type, sizeof(tm->garg_type), "equilibrado");
+    }
+}
+
+/* ---------------- 1 s reader pass ---------------- */
+
+/* Only reads that the kernel answers from memory (/proc counters, fast sensors): this
+   never sleeps on hardware, so it keeps its 1 s pace whatever the machine is doing. */
+static void fast_pass(Telemetry *tm) {
     double now_mono = mono_sec();
     double dt = g_st.last_mono > 0 ? (now_mono - g_st.last_mono) : 0.0;
     g_st.last_mono = now_mono;
@@ -1509,28 +1722,12 @@ void data_sample(Telemetry *tm) {
     tm->connected = true;
     tm->has_data = true;
 
-    g_st.fast = tm->game_active;
     sample_cpu(tm, dt);
     sample_mem(tm);
-    sample_headset(tm, now_mono);
-    sample_gpu(tm, now_mono);
-    sample_thermals_fans(tm, now_mono);
-    sample_disks(tm, dt, now_mono);
+    apply_slow(tm, now_mono);
+    sample_thermals_fans(tm);
+    sample_disks(tm, dt);
     sample_net(tm, dt);
-    /* Walking every process is the most expensive reading: once a minute when idle,
-       every 10 s while a game runs. CPU % is then the average over that window. */
-    {
-        static double last_scan_mono;
-        bool scan = due(&g_st.t_procs, now_mono, g_st.fast ? 10.0 : 60.0);
-        if (g_st.proc_gen < 2) scan = true;   /* first two walks back to back: CPU % shows at once */
-        if (scan) {
-            double sdt = last_scan_mono > 0 ? now_mono - last_scan_mono : 0.0;
-            last_scan_mono = now_mono;
-            sample_procs_and_game(tm, sdt, now_mono);
-        } else if (tm->game_active) {
-            tm->game_dur = now_mono - g_st.game_start_mono;
-        }
-    }
 
     /* Power aggregation */
     double cw = isnan(tm->cpu_w) ? 0.0 : tm->cpu_w;
@@ -1540,8 +1737,10 @@ void data_sample(Telemetry *tm) {
         tm->pot_cpu = tm->cpu_w;
         tm->pot_gpu = tm->gpu_w;
         tm->pot_tot = cw + gw;
+        /* time constant ~2 minutes whatever the sampling period */
+        double a = dt > 0 && dt < 30.0 ? fmin(1.0, dt / 125.0) : 0.04;
         if (g_st.pot_ema <= 0) g_st.pot_ema = tm->pot_tot;
-        else g_st.pot_ema = g_st.pot_ema * 0.96 + tm->pot_tot * 0.04;
+        else g_st.pot_ema = g_st.pot_ema * (1.0 - a) + tm->pot_tot * a;
         if (tm->pot_tot > g_st.pot_peak) g_st.pot_peak = tm->pot_tot;
         if (dt > 0.1 && dt < 30.0) g_st.pot_wh += tm->pot_tot * dt / 3600.0;
         tm->pot_normal = g_st.pot_ema;
@@ -1582,6 +1781,129 @@ void data_sample(Telemetry *tm) {
             tm->hist[tm->nhist++] = hr;
         }
     }
+}
+
+/* One synchronous reading, for --screenshot and tests: the background pass runs inline
+   and the ping round sent here is read at the next call. */
+void data_sample(Telemetry *tm) {
+    if (!g_st.inited) data_init(tm, true);
+    if (!g_th.bgt && (g_th.bgt = malloc(sizeof(Telemetry)))) memcpy(g_th.bgt, tm, sizeof(Telemetry));
+    if (g_th.bgt) bg_pass(g_th.bgt, mono_sec(), g_st.proc_gen < 2);
+    fast_pass(tm);
+}
+
+/* ---------------- Threads ---------------- */
+
+static void set_thread_nice(int nice) {
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice);
+}
+
+/* Sleep until `deadline` (monotonic seconds) or until data_stop(); false when stopping */
+static bool wait_until(double deadline) {
+    for (;;) {
+        double rem = deadline - mono_sec();
+        if (rem <= 0) return true;
+        struct pollfd pfd = { .fd = g_th.stop_fd, .events = POLLIN };
+        int r = poll(&pfd, 1, (int)ceil(rem * 1000.0));
+        if (r > 0) return false;
+        if (r < 0 && errno != EINTR) return false;
+    }
+}
+
+static void *fast_thread(void *arg) {
+    (void)arg;
+    double next = mono_sec() + DATA_PERIOD_S;
+    while (wait_until(next)) {
+        fast_pass(g_th.work);
+        pthread_mutex_lock(&g_mx);
+        memcpy(g_th.pub, g_th.work, sizeof(Telemetry));
+        pthread_mutex_unlock(&g_mx);
+        uint64_t one = 1;
+        if (g_th.notify_fd >= 0) (void)!write(g_th.notify_fd, &one, sizeof(one));
+        next += DATA_PERIOD_S;
+        double now = mono_sec();
+        if (next < now) next = now + DATA_PERIOD_S;   /* fell behind (suspend, starved): no burst */
+    }
+    hot_close_all();
+    return NULL;
+}
+
+static void *slow_thread(void *arg) {
+    (void)arg;
+    /* Lowest weight but still the normal scheduler: SCHED_IDLE would get no time at all
+       while every core is busy, which is exactly when the process list matters */
+    set_thread_nice(19);
+    /* 0.1 s ahead of each 1 s reading, so it picks up fresh graphics card values */
+    double next = mono_sec() + DATA_PERIOD_S - 0.1;
+    while (wait_until(next)) {
+        bg_pass(g_th.bgt, mono_sec(), false);
+        next += DATA_PERIOD_S;
+        double now = mono_sec();
+        if (next < now) next = now + DATA_PERIOD_S - 0.1;
+    }
+    hot_close_all();
+    return NULL;
+}
+
+bool data_start(Telemetry *tm, bool enable_nvml, int notify_fd) {
+    data_init(tm, enable_nvml);
+    g_th.pub = calloc(1, sizeof(Telemetry));
+    g_th.work = calloc(1, sizeof(Telemetry));
+    g_th.bgt = calloc(1, sizeof(Telemetry));
+    if (!g_th.pub || !g_th.work || !g_th.bgt) return false;
+    /* First reading in place, two process walks back to back so CPU % shows at once */
+    memcpy(g_th.work, tm, sizeof(Telemetry));
+    memcpy(g_th.bgt, tm, sizeof(Telemetry));
+    bg_pass(g_th.bgt, mono_sec(), true);
+    fast_pass(g_th.work);
+    usleep(120000);
+    bg_pass(g_th.bgt, mono_sec(), true);
+    fast_pass(g_th.work);
+    memcpy(tm, g_th.work, sizeof(Telemetry));
+    memcpy(g_th.pub, g_th.work, sizeof(Telemetry));
+
+    g_th.notify_fd = notify_fd;
+    g_th.stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (g_th.stop_fd < 0) return false;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    bool ok = pthread_create(&g_th.fast_th, &at, fast_thread, NULL) == 0;
+    if (ok && pthread_create(&g_th.slow_th, &at, slow_thread, NULL) != 0) {
+        uint64_t one = 1;
+        (void)!write(g_th.stop_fd, &one, sizeof(one));
+        pthread_join(g_th.fast_th, NULL);
+        ok = false;
+    }
+    pthread_attr_destroy(&at);
+    g_th.running = ok;
+    return ok;
+}
+
+/* Copy the newest reading into dst; false when nothing new since the last call */
+bool data_snapshot(Telemetry *dst) {
+    bool fresh = false;
+    pthread_mutex_lock(&g_mx);
+    if (g_th.pub && g_th.pub->seq != dst->seq) {
+        memcpy(dst, g_th.pub, sizeof(Telemetry));
+        fresh = true;
+    }
+    pthread_mutex_unlock(&g_mx);
+    return fresh;
+}
+
+void data_stop(void) {
+    if (g_th.running) {
+        uint64_t one = 1;
+        (void)!write(g_th.stop_fd, &one, sizeof(one));
+        pthread_join(g_th.fast_th, NULL);
+        pthread_join(g_th.slow_th, NULL);
+        g_th.running = false;
+    }
+    if (g_th.stop_fd >= 0) { close(g_th.stop_fd); g_th.stop_fd = -1; }
+    data_shutdown();
+    free(g_th.pub); free(g_th.work); free(g_th.bgt);
+    g_th.pub = g_th.work = g_th.bgt = NULL;
 }
 
 /* ---------------- Synthetic Demo Telemetry (for --demo / --gaming previews) ---------------- */

@@ -70,6 +70,8 @@ jobs:
           pacman -U --noconfirm ./pc-panel-*.pkg.tar.zst
           pc-panel-tray --version
           pc-panel-monitor --version
+          # The reader threads on this distribution: 3 s of live readings, then one frame
+          timeout 60 pc-panel-monitor --no-gpu --wait 3 --screenshot /tmp/live.ppm
       - uses: actions/upload-artifact@v4
         with:
           name: arch
@@ -94,6 +96,8 @@ jobs:
           dnf -y install ./pc-panel-*.rpm
           pc-panel-tray --version
           pc-panel-monitor --version
+          # The reader threads on this distribution: 3 s of live readings, then one frame
+          timeout 60 pc-panel-monitor --no-gpu --wait 3 --screenshot /tmp/live.ppm
       - uses: actions/upload-artifact@v4
         with:
           name: rpm

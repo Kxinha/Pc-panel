@@ -1,3 +1,37 @@
+## 0.11.0: every second, also under full load
+
+- **Readings every second** instead of every 5 (2 while gaming). Charts still span 10 minutes,
+  now with a point a second; peaks are kept when a chart has more points than pixels.
+- **No more freezing when the machine is busy.** Until 0.10.0 the panel ran in the idle scheduler
+  class, which gets no processor time while every core is busy, and it read sensors that wait on
+  hardware in the same loop as the window. Measured with the window on two cores filled by
+  spinning programs (32 of them): 0.10.0 drew 2 frames in 40 s and went 21.9 s without an update;
+  0.11.0 drew 40 frames in 40 s, never more than 1.0 s apart.
+  - Two reader threads. The 1 s one only reads what the kernel answers from memory (processor,
+    memory, disk and network counters, fast sensors) and never waits on hardware. A background
+    one (nice 19) reads what can wait: NVMe temperatures (each read is an admin command to the
+    drive, about 2.3 ms here and much longer under heavy disk load), the DDR5 and motherboard
+    sensors, the NVIDIA library, free space and the process list. Any sensor that takes more than
+    0.3 ms to answer is moved there on its own, so slow embedded controllers on notebooks are
+    handled too. If the background values lag, the graphics card and process panels say how old
+    they are instead of showing them as live.
+  - Normal scheduler at nice 5 for the window and the 1 s reader, nice 19 for the background
+    reader. The program image and the font atlas are locked in RAM (about 0.6 MiB), so the window
+    still draws when the machine is swapping.
+- **Ping fixed.** A ping slower than 35 ms counted as lost, so the panel could report the internet
+  as offline on a normal 40 ms connection. Pings are now sent at each tick and read at the next,
+  with the kernel receive time, so the reading is right even when the panel runs late, and only no
+  answer within a second counts as lost. Loss and jitter cover the last 60 s.
+- **Top processes every 3 s** (was once a minute, 10 s while gaming), with VRAM per program at the
+  same pace; a game is detected within 3 s. Graphics card fan every 5 s (was once a minute).
+- Taking a frame no longer waits: one reading went from about 38 ms of waiting (two pings and the
+  NVMe sensors) to 0.3 ms.
+- **Cost**, measured side by side over 5 minutes with the window open: 0.26 % of one core
+  (0.10.0: 0.04 %), 5.6 wakeups a second (3.2), memory unchanged at about 29 MiB PSS. Per second
+  that is about 0.9 ms drawing, 0.4 ms of 1 s readings and 1 ms in the background thread, most of
+  it the walk over every process every 3 s.
+- `make check` and the Arch and Fedora package builds now also run the reader threads for 3 s.
+
 ## 0.10.0: RAM, swap file and alert details
 
 - The monitor shows the highest-severity alert first. Click it to inspect every active

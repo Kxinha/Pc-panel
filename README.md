@@ -49,7 +49,8 @@ On a window narrower than 1280 px (half of a 1080p screen, for example) it shows
 panels in two columns: processor, graphics card, power or the running game, network, memory,
 temperatures and the top programs.
 
-A game is detected on its own; while it runs, readings come every 2 seconds instead of 5.
+Readings come every second, also when the machine is under full load (see Cost). The top
+processes are read every 3 seconds, a game is detected within 3 seconds.
 
 ## Alerts in the monitor
 
@@ -82,25 +83,43 @@ about 7 MiB, graphics card readings off), **Start with system** and **Quit**. Ch
 
 ## Cost
 
-Measured on the development machine (Ryzen 7 9800X3D, RTX 3060 Ti), share of one processor core
-over 9 minutes, window open:
+Measured on the development machine (Ryzen 7 9800X3D, RTX 3060 Ti), 0.10.0 and 0.11.0 side by
+side in a headless KWin over 5 minutes, window open at 960 x 1044:
 
-| | 0.9.0 first build | 0.9.2 |
+| | 0.10.0 | 0.11.0 |
 |---|---|---|
-| Processor | 0.30 to 0.60 % | **0.04 %** |
-| Wakeups per second | 6.4 | 1.8 to 2.9 |
-| Memory | about 52 MiB | about 52 MiB |
+| Readings | every 5 s (2 s gaming) | **every 1 s** |
+| Top processes | every 60 s (10 s gaming) | **every 3 s** |
+| Processor | 0.04 % of one core | 0.26 % of one core |
+| Wakeups per second | 3.2 | 5.6 |
+| Memory (PSS) | 28.8 MiB | 29.2 MiB |
+| Window on 2 cores filled by 32 busy programs | 2 frames in 40 s, 21.9 s frozen | **40 frames in 40 s, at most 1.0 s apart** |
 
-How it gets there:
+Per second, 0.11.0 spends about 0.9 ms drawing, 0.4 ms on the 1 s readings and 1 ms in the
+background thread (mostly the walk over every process, about 2 ms every 3 s).
 
+How it stays light and keeps up:
+
+- **Two reader threads.** The 1 s reader only reads what the kernel answers from memory
+  (processor, memory, disk and network counters, fast sensors), so it never waits on hardware.
+  The background reader (nice 19) takes what can wait: NVMe temperatures (an admin command to the
+  drive each time), DDR5 and motherboard sensors, the NVIDIA library, free space and the process
+  list. A sensor that takes more than 0.3 ms to answer is moved there on its own. When those
+  values lag, the graphics card and process panels show their age.
+- **Normal scheduler, low priority**: nice 5 for the window and the 1 s reader. The idle class
+  used before 0.11.0 gets no time at all while every core is busy. The program image and the
+  font atlas are locked in RAM (about 0.6 MiB) so the window still draws while the machine swaps.
+- **Pings never wait**: sent at one tick, read at the next with the kernel receive time.
 - Each reading builds a record of every drawing call, compares it with the frame on screen, and
-  redraws and sends to the compositor only the boxes that changed. A new number repaints only that
-  number. When nothing changed, nothing is sent. The partial frame is checked pixel for pixel
-  against a full redraw by `tests/partial-redraw.c`.
-- Slow sources have their own pace: the process list, VRAM per program and graphics card fan and
-  power limit once a minute (every 10 s while gaming); motherboard temperature and fans every
-  5 minutes (every minute while gaming), because each read of the Nuvoton fan chip costs about 5 ms
-  of processor time; DDR5 temperature once a minute.
+  redraws and sends to the compositor only the boxes that changed. When nothing changed, nothing
+  is sent. The partial frame is checked pixel for pixel against a full redraw by
+  `tests/partial-redraw.c`.
+- Charts keep the lowest and highest point of every 2 pixel column, so peaks stay and the line
+  costs a third of drawing every reading.
+- Slow sources keep their own pace: graphics card fan every 5 s; power limit and PCIe link once a
+  minute (10 s while gaming); motherboard temperature and fans every 5 minutes (every minute while
+  gaming), because each read of the Nuvoton fan chip costs about 5 ms of processor time; DDR5
+  temperature once a minute; NVMe temperatures every 5 s.
 - Sensor files are opened once and read again with `pread`.
 - When the compositor reports the window as hidden (for example minimized on KDE Plasma), it draws nothing.
 - About 27 MiB of the memory is the NVIDIA library; Eco mode leaves it out.
