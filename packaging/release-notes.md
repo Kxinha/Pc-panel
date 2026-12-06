@@ -1,3 +1,31 @@
+## 0.12.0: a disk at 100 % can not hide anymore
+
+A PC can freeze with every meter far from 100 %: the processor idle, RAM free, and the system disk
+with a queue that never empties. A cheap SSD (no DRAM, nearly full) can sit at 100 % busy while
+moving only 20 MB/s, each request waiting more than half a second, and everything that touches
+that disk stalls. Before this version the panel only had a small grey "busy" figure for it, and a
+half screen window did not show disks at all.
+
+- **Disk saturation alert.** Busy share over the last 5 seconds: warning at 90 %, high at 98 %,
+  critical at 98 % with requests taking 100 ms or more (the point where programs freeze). The alert
+  reads first in the top bar, for example `Disk 100% busy · 633 ms · System /`.
+- **PC waiting on disk alert**, from the kernel pressure figure (`/proc/pressure/io`, "full": the
+  share of time every task that wanted to run was waiting on storage): warning at 10 %, high at
+  25 %, critical at 50 %. This is the freeze itself, whichever disk causes it.
+- **The disk row stands out**: tinted in the level color with a colored edge, the read and write
+  speed in the same color and a filled `BUSY 100% · 633 ms` badge. The Storage header gets a
+  `DISK 100%` (or `PC WAITS 41%`) badge and the name of the program moving the most data, such as
+  `qemu-system-x86 29.3 MB/s`.
+- **Half screen windows show the disks while one is saturated**: they take the place of the program
+  list and give it back when the disk calms down.
+- Same colors as every other alert in each of the 10 themes; nothing changes while no disk is
+  saturated.
+- **Cost**: one more small file read a second. Per program disk traffic is read only while a disk is
+  saturated (one extra read per process every 3 s) and only for your own programs. Measured side by
+  side over 60 s: 0.157 % of one core against 0.170 % for 0.11.0, the same within noise.
+- Tested with alert unit tests, the pixel for pixel partial redraw test with saturation coming and
+  going, every theme and layout at 1920 and 960 px, and live with a direct read saturating a SATA SSD.
+
 ## 0.11.0: every second, also under full load
 
 - **Readings every second** instead of every 5 (2 while gaming). Charts still span 10 minutes,

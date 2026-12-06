@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.11.0
+Version:        0.12.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -41,6 +41,10 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Sun Dec 06 2026 PC Panel contributors - 0.12.0-1
+- Disk saturation and storage wait alerts: tinted disk row, busy badge with request time,
+  the program moving the most data, and disks shown on narrow windows while saturated
+
 * Sun Dec 06 2026 PC Panel contributors - 0.11.0-1
 - Readings every second, kept up under full processor load; slow sensors, NVIDIA and the
   process list read by a background thread; pings no longer block or cap at 35 ms

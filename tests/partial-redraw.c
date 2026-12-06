@@ -59,6 +59,17 @@ static void wobble(Telemetry *tm, int step) {
     for (int i = 0; i < tm->nprog_ram; i++) if (rnd() < 0.2) tm->prog_ram[i].val = 1e5 + rnd() * 2e6;
     if (rnd() < 0.1) tm->nprog_cpu = (int)(rnd() * 4);
     tm->swap_file_kb = (step % 45 < 15) ? 8192 : 0;
+    /* Disk saturation comes and goes: tinted row, badges, header culprit, narrow swap */
+    if (rnd() < 0.1) {
+        int k = (int)(rnd() * tm->ndisks);
+        tm->disks[k].busy_avg = rnd() < 0.5 ? rnd() * 60 : 88 + rnd() * 12;
+        tm->disks[k].wait_ms = rnd() * 700;
+    }
+    if (rnd() < 0.1) tm->io_psi = rnd() < 0.6 ? 0 : rnd() * 70;
+    if (rnd() < 0.1) {
+        if (rnd() < 0.5) tm->io_top_name[0] = 0;
+        else { snprintf(tm->io_top_name, sizeof(tm->io_top_name), "qemu-system-x86"); tm->io_top_mbs = rnd() * 400; }
+    }
     data_evaluate_alerts(tm);
     if (rnd() < 0.08) tm->game_active = !tm->game_active;
     if (rnd() < 0.05) tm->uptime += 60;

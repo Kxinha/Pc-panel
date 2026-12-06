@@ -39,7 +39,8 @@ web page. Settings in `~/.config/pc-panel` are kept.
 - **Memory and VRAM**: used, page cache, available, swap, and the program using the most VRAM
 - **Thermals and cooling**: processor, graphics card, NVMe, SSD, motherboard and DDR5
   temperatures with the highest value seen, graphics card and motherboard fans
-- **Storage**: free space, temperature, read and write speed and busy share per disk
+- **Storage**: free space, temperature, read and write speed and busy share per disk, with an
+  alert when a disk is saturated and the name of the program moving the most data
 - **Top processes** by RAM, CPU and VRAM
 - **System**: uptime, kernel, NVIDIA driver, and what the panel itself costs
 - **Headset battery** (or another wireless device the kernel reports, such as a mouse or a
@@ -47,7 +48,8 @@ web page. Settings in `~/.config/pc-panel` are kept.
 
 On a window narrower than 1280 px (half of a 1080p screen, for example) it shows only the main
 panels in two columns: processor, graphics card, power or the running game, network, memory,
-temperatures and the top programs.
+temperatures and the top programs. While a disk is saturated, the disks take the place of the
+program list.
 
 Readings come every second, also when the machine is under full load (see Cost). The top
 processes are read every 3 seconds, a game is detected within 3 seconds.
@@ -63,6 +65,16 @@ RAM usage raises a warning at 82%, high at 88% and critical at 94%. A swap file 
 as soon as it holds any pages and clears when its usage returns to zero. The reading counts
 space occupied in regular swap files. Compressed zram and swap partitions are excluded from this
 alert. Pages can remain in a swap file after disk activity has stopped.
+
+A disk is saturated when its queue is never empty, whatever its speed: a cheap SSD can sit at
+100 % busy while moving 20 MB/s, and every program that touches it freezes while the processor
+and memory look idle. The busy share of the last 5 seconds raises a warning at 90 %, high at 98 %
+and critical at 98 % with requests taking 100 ms or more. A second alert, PC waiting on disk, reads
+the kernel pressure figure (`/proc/pressure/io`, full: the share of time every runnable task was
+waiting on storage) and raises a warning at 10 %, high at 25 % and critical at 50 %. The disk row
+is tinted in the alert color with a `BUSY` badge and the request time, and the Storage header names
+the program reading or writing the most (only your own programs; that extra reading runs only
+while a disk is saturated).
 
 ## Using the window
 

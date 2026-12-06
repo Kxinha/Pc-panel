@@ -261,8 +261,11 @@ typedef struct {
     char mount[128];
     char bdev[32];      /* e.g., nvme0n1, sda */
     int temp_idx;       /* index in g_st.temps, -1 if none */
-    unsigned long long prev_rsec, prev_wsec, prev_ioticks;
+    unsigned long long prev_rsec, prev_wsec, prev_ioticks, prev_ops, prev_opms;
     bool has_prev;
+    /* Last 5 readings: busy share and request time, for a steady saturation figure */
+    double ring_busy[5], ring_ms[5], ring_ops[5], ring_dt[5];
+    int ring_i, ring_n;
     double total_b, free_b;
     bool has_space;
 } DiskSrc;
@@ -270,7 +273,9 @@ typedef struct {
 typedef struct {
     pid_t pid;
     unsigned long long ticks;
+    unsigned long long io;   /* read_bytes + write_bytes, valid when io_gen == gen */
     uint32_t gen;
+    uint32_t io_gen;
 } PidCpu;
 
 static struct {
@@ -358,11 +363,15 @@ typedef struct {
     bool hs_ok, hs_charging;
     int hs_pct;
     char hs_name[32];
+    char io_top_name[40];
+    double io_top_mbs;
 } SlowPart;
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static SlowPart g_slow;
 static double g_cpu_uso_shared;             /* for the game bottleneck, under g_mx */
+static bool g_io_watch;                     /* a disk is saturated: the process walk also reads
+                                               /proc/<pid>/io to name the culprit; under g_mx */
 
 static struct {
     bool running;
@@ -990,10 +999,16 @@ static void sample_mem(Telemetry *tm) {
         } else tm->swap_file_kb = NAN;
     }
 
-    char pbuf[128];
+    char pbuf[192];
     if (read_hot_str("/proc/pressure/memory", pbuf, sizeof(pbuf))) {
         char *p = strstr(pbuf, "avg10=");
         if (p) tm->ram_psi = strtod(p + 6, NULL);
+    }
+    /* "full" = every task that wanted to run was waiting on storage: the machine froze */
+    if (read_hot_str("/proc/pressure/io", pbuf, sizeof(pbuf))) {
+        char *f = strstr(pbuf, "full ");
+        char *p = f ? strstr(f, "avg10=") : NULL;
+        if (p) tm->io_psi = strtod(p + 6, NULL);
     }
 }
 
@@ -1216,7 +1231,7 @@ static void bg_read_space(double now) {
 
 static void sample_disks(Telemetry *tm, double dt) {
     /* Read /proc/diskstats once for all disks */
-    typedef struct { char name[32]; unsigned long long rsec, wsec, iot; } DStat;
+    typedef struct { char name[32]; unsigned long long rsec, wsec, iot, ops, opms; } DStat;
     DStat ds_arr[32];
     int nds = 0;
     static char dbuf[16384];
@@ -1249,6 +1264,8 @@ static void sample_disks(Telemetry *tm, double dt) {
                         ds_arr[nds].rsec = rsec;
                         ds_arr[nds].wsec = wsec;
                         ds_arr[nds].iot = iot;
+                        ds_arr[nds].ops = rd + wr;
+                        ds_arr[nds].opms = rt + wt;
                         nds++;
                         break;
                     }
@@ -1283,10 +1300,31 @@ static void sample_disks(Telemetry *tm, double dt) {
                     d->read_mbs  = (double)(ds_arr[j].rsec - src->prev_rsec) * 512.0 / (1048576.0 * dt);
                     d->write_mbs = (double)(ds_arr[j].wsec - src->prev_wsec) * 512.0 / (1048576.0 * dt);
                     d->busy_pct  = fmin(100.0, (double)(ds_arr[j].iot - src->prev_ioticks) / (dt * 10.0));
+                    /* Requests finished in this second and the time they took. A request that
+                       never finishes adds nothing, so a disk stuck at 100 % with nothing
+                       completing counts the whole second as waiting. */
+                    double ops = ds_arr[j].ops >= src->prev_ops ? (double)(ds_arr[j].ops - src->prev_ops) : 0;
+                    double ms = ds_arr[j].opms >= src->prev_opms ? (double)(ds_arr[j].opms - src->prev_opms) : 0;
+                    if (ops < 1 && d->busy_pct >= 98) { ops = 1; ms = dt * 1000.0; }
+                    int k = src->ring_i;
+                    src->ring_busy[k] = d->busy_pct * dt; src->ring_ms[k] = ms;
+                    src->ring_ops[k] = ops; src->ring_dt[k] = dt;
+                    src->ring_i = (k + 1) % 5;
+                    if (src->ring_n < 5) src->ring_n++;
+                }
+                if (src->ring_n > 0) {
+                    double sb = 0, sm = 0, so = 0, sd = 0;
+                    for (int k = 0; k < src->ring_n; k++) {
+                        sb += src->ring_busy[k]; sm += src->ring_ms[k]; so += src->ring_ops[k]; sd += src->ring_dt[k];
+                    }
+                    d->busy_avg = sd > 0 ? sb / sd : 0;
+                    d->wait_ms = so > 0 ? sm / so : 0;
                 }
                 src->prev_rsec = ds_arr[j].rsec;
                 src->prev_wsec = ds_arr[j].wsec;
                 src->prev_ioticks = ds_arr[j].iot;
+                src->prev_ops = ds_arr[j].ops;
+                src->prev_opms = ds_arr[j].opms;
                 src->has_prev = true;
                 break;
             }
@@ -1346,8 +1384,12 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
     if (!d) return;
 
     g_st.proc_gen++;
-    ProgItem ram_agg[64], cpu_agg[64];
-    int nram = 0, ncpu = 0;
+    ProgItem ram_agg[64], cpu_agg[64], io_agg[64];
+    int nram = 0, ncpu = 0, nio = 0;
+    /* Per program disk traffic only while a disk is saturated: one more read per process */
+    pthread_mutex_lock(&g_mx);
+    bool want_io = g_io_watch;
+    pthread_mutex_unlock(&g_mx);
     char found_game[64] = "";
 
     struct dirent *de;
@@ -1412,6 +1454,28 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
         unsigned long long ticks = ut + st;
         double cpu_pct = 0.0;
 
+        /* Bytes this process made the disks read or write (page cache hits excluded).
+           Readable for our own processes; others fail with EACCES and are skipped. */
+        unsigned long long iob = 0;
+        bool has_io = false;
+        if (want_io) {
+            char ip[64], ibuf[256];
+            snprintf(ip, sizeof(ip), "%d/io", pid);
+            int ifd = openat(dirfd(d), ip, O_RDONLY | O_CLOEXEC);
+            ssize_t in = ifd >= 0 ? read(ifd, ibuf, sizeof(ibuf) - 1) : -1;
+            if (ifd >= 0) close(ifd);
+            if (in > 0) {
+                ibuf[in] = 0;
+                char *rb = strstr(ibuf, "\nread_bytes: ");
+                char *wb = strstr(ibuf, "\nwrite_bytes: ");
+                if (rb && wb) {
+                    iob = strtoull(rb + 13, NULL, 10) + strtoull(wb + 14, NULL, 10);
+                    has_io = true;
+                }
+            }
+        }
+        double io_mbs = 0.0;
+
         /* Hash slot lookup for previous CPU ticks */
         unsigned h = ((unsigned)pid * 2654435761u) & 1023u;
         for (int probe = 0; probe < 16; probe++) {
@@ -1420,14 +1484,20 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
                 if (g_st.pid_tbl[idx].gen == g_st.proc_gen - 1 && dt > 0.1 && ticks >= g_st.pid_tbl[idx].ticks) {
                     cpu_pct = 100.0 * (double)(ticks - g_st.pid_tbl[idx].ticks) / ((double)g_st.clk_tck * dt * g_st.ncpus);
                 }
+                if (has_io && g_st.pid_tbl[idx].io_gen != 0 && g_st.pid_tbl[idx].io_gen == g_st.proc_gen - 1 && dt > 0.1 && iob >= g_st.pid_tbl[idx].io)
+                    io_mbs = (double)(iob - g_st.pid_tbl[idx].io) / (1048576.0 * dt);
                 g_st.pid_tbl[idx].ticks = ticks;
                 g_st.pid_tbl[idx].gen = g_st.proc_gen;
+                g_st.pid_tbl[idx].io = iob;
+                g_st.pid_tbl[idx].io_gen = has_io ? g_st.proc_gen : 0;
                 break;
             }
             if (g_st.pid_tbl[idx].gen < g_st.proc_gen - 1 || g_st.pid_tbl[idx].pid == 0) {
                 g_st.pid_tbl[idx].pid = pid;
                 g_st.pid_tbl[idx].ticks = ticks;
                 g_st.pid_tbl[idx].gen = g_st.proc_gen;
+                g_st.pid_tbl[idx].io = iob;
+                g_st.pid_tbl[idx].io_gen = has_io ? g_st.proc_gen : 0;
                 break;
             }
         }
@@ -1449,6 +1519,16 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
             else if (ncpu < 64) {
                 snprintf(cpu_agg[ncpu].name, sizeof(cpu_agg[ncpu].name), "%.39s", nm);
                 cpu_agg[ncpu].val = cpu_pct; cpu_agg[ncpu].count = 1; ncpu++;
+            }
+        }
+
+        if (io_mbs >= 0.05) {
+            int idx = -1;
+            for (int j = 0; j < nio; j++) if (strcmp(io_agg[j].name, nm) == 0) { idx = j; break; }
+            if (idx >= 0) { io_agg[idx].val += io_mbs; io_agg[idx].count++; }
+            else if (nio < 64) {
+                snprintf(io_agg[nio].name, sizeof(io_agg[nio].name), "%.39s", nm);
+                io_agg[nio].val = io_mbs; io_agg[nio].count = 1; nio++;
             }
         }
 
@@ -1485,6 +1565,14 @@ static void sample_procs_and_game(Telemetry *tm, double dt, double now_mono) {
     tm->nprog_cpu = ncpu > MAX_PROGS ? MAX_PROGS : ncpu;
     for (int i = 0; i < tm->nprog_ram; i++) tm->prog_ram[i] = ram_agg[i];
     for (int i = 0; i < tm->nprog_cpu; i++) tm->prog_cpu[i] = cpu_agg[i];
+    tm->io_top_name[0] = 0;
+    tm->io_top_mbs = 0;
+    for (int i = 0; i < nio; i++) {
+        if (io_agg[i].val > tm->io_top_mbs) {
+            tm->io_top_mbs = io_agg[i].val;
+            snprintf(tm->io_top_name, sizeof(tm->io_top_name), "%.39s", io_agg[i].name);
+        }
+    }
 
     if (found_game[0]) {
         if (!tm->game_active || strcmp(g_st.game_name, found_game) != 0) {
@@ -1621,6 +1709,32 @@ void data_evaluate_alerts(Telemetry *tm) {
         snprintf(item->text, sizeof(item->text), "%s battery %d%%", tm->hs_name[0] == 'H' ? "Headset" : "Device", tm->hs_pct);
         snprintf(item->limit, sizeof(item->limit), "<= %d%%", tm->nv_hs == 3 ? 5 : 10);
     }
+
+    /* Storage. A disk whose queue is never empty for 5 s is saturated (the "100 %" of a disk:
+       busy share, not speed; a cheap SSD can sit there at 20 MB/s). Saturated with requests
+       taking 100 ms or more means every program that touches that disk stalls. */
+    int disk_nv = 0, busiest = -1;
+    for (int i = 0; i < tm->ndisks; i++) {
+        DiskItem *d = &tm->disks[i];
+        d->io_nv = d->busy_avg >= 98 ? (d->wait_ms >= 100 ? 3 : 2) : d->busy_avg >= 90 ? 1 : 0;
+        if (busiest < 0 || d->io_nv > tm->disks[busiest].io_nv ||
+            (d->io_nv == tm->disks[busiest].io_nv && d->busy_avg > tm->disks[busiest].busy_avg)) busiest = i;
+        if (d->io_nv > disk_nv) disk_nv = d->io_nv;
+    }
+    tm->io_disk = busiest;
+    item = active_alert(tm, ALERT_DISK_BUSY, disk_nv, 1);
+    if (item) {
+        const DiskItem *d = &tm->disks[busiest];
+        /* Reading first: the rail badge cuts long lines from the right */
+        if (d->wait_ms >= 10)
+            snprintf(item->text, sizeof(item->text), "Disk %.0f%% busy · %.0f ms · %.40s", d->busy_avg, d->wait_ms, d->name);
+        else
+            snprintf(item->text, sizeof(item->text), "Disk %.0f%% busy · %.40s", d->busy_avg, d->name);
+        snprintf(item->limit, sizeof(item->limit), disk_nv == 3 ? ">= 98%% busy + 100 ms wait" : disk_nv == 2 ? ">= 98%% busy" : ">= 90%% busy");
+    }
+    int stall = upper_alert(tm, ALERT_IO_STALL, "PC waiting on disk", tm->io_psi, "%", (int[]){0, 10, 25, 50}, 1);
+    tm->nv_io = disk_nv > stall ? disk_nv : stall;
+
     tm->worst_nv = tm->nalerts ? tm->alerts[0].nv : 0;
 }
 
@@ -1671,6 +1785,10 @@ static void bg_pass(Telemetry *bt, double now, bool force_procs) {
     o->game_start_mono = g_st.game_start_mono;
     o->hs_ok = bt->hs_ok; o->hs_pct = bt->hs_pct; o->hs_charging = bt->hs_charging;
     snprintf(o->hs_name, sizeof(o->hs_name), "%.31s", bt->hs_name);
+    if (walked) {
+        snprintf(o->io_top_name, sizeof(o->io_top_name), "%.39s", bt->io_top_name);
+        o->io_top_mbs = bt->io_top_mbs;
+    }
     pthread_mutex_unlock(&g_mx);
 }
 
@@ -1694,6 +1812,8 @@ static void apply_slow(Telemetry *tm, double now) {
         if (!o->game_active) tm->has_fps = false;
         tm->hs_ok = o->hs_ok; tm->hs_pct = o->hs_pct; tm->hs_charging = o->hs_charging;
         snprintf(tm->hs_name, sizeof(tm->hs_name), "%.31s", o->hs_name);
+        snprintf(tm->io_top_name, sizeof(tm->io_top_name), "%.39s", o->io_top_name);
+        tm->io_top_mbs = o->io_top_mbs;
         tm->bg_age = now - o->t_mono;
         tm->procs_age = now - o->t_procs;
     }
@@ -1753,6 +1873,9 @@ static void fast_pass(Telemetry *tm) {
     if (read_hot_str("/proc/uptime", ubuf, sizeof(ubuf))) tm->uptime = strtod(ubuf, NULL);
 
     data_evaluate_alerts(tm);
+    pthread_mutex_lock(&g_mx);
+    g_io_watch = tm->nv_io >= 1;
+    pthread_mutex_unlock(&g_mx);
 
     /* Append to chronological history ring (skip first sample before CPU deltas settle) */
     if (tm->seq >= 2) {
