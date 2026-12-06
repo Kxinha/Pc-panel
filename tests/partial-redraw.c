@@ -39,8 +39,11 @@ static void push_hist(Telemetry *tm) {
 }
 
 static void wobble(Telemetry *tm, int step) {
-    tm->t += 5;
+    tm->t += DATA_PERIOD_S;
     tm->seq++;
+    /* Now and then the background reader lags: stale labels on GPU and processes */
+    tm->bg_age = rnd() < 0.05 ? 5 + rnd() * 20 : rnd();
+    tm->procs_age = rnd() < 0.05 ? 12 + rnd() * 30 : rnd() * PROCS_PERIOD_S;
     /* Most steps change only a few numbers, like real idle readings */
     if (rnd() < 0.7) tm->cpu_uso = fmax(0, fmin(100, tm->cpu_uso + (rnd() - 0.5) * 20));
     if (rnd() < 0.5) tm->gpu_uso = fmax(0, fmin(100, tm->gpu_uso + (rnd() - 0.5) * 30));
@@ -102,7 +105,7 @@ int main(int argc, char **argv) {
     static Telemetry tm;
     data_fill_demo(&tm, false);
     tm.ncores = 16;
-    for (int i = 0; i < 130; i++) wobble(&tm, i);
+    for (int i = 0; i < MAX_HIST + 40; i++) wobble(&tm, i);
 
     int sizes[][2] = {{1600, 900}, {1920, 1080}, {960, 1080}};
     int si = 0;

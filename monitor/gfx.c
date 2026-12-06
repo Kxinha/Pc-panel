@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -618,6 +619,7 @@ typedef struct {
     int count;
     GlyphEntry *glyphs;
     uint8_t *alpha;
+    size_t alpha_len;
 } BakedFont;
 
 static BakedFont g_fonts[F_COUNT];
@@ -783,6 +785,7 @@ void gfx_fonts_init(void) {
         }
         bf->glyphs = calloc((size_t)ncp, sizeof(GlyphEntry));
         bf->alpha = malloc(total_bytes > 0 ? total_bytes : 1);
+        bf->alpha_len = total_bytes;
         if (!bf->glyphs || !bf->alpha) {
             free(bf->glyphs); free(bf->alpha);
             bf->glyphs = NULL; bf->alpha = NULL;
@@ -822,6 +825,15 @@ void gfx_fonts_init(void) {
     }
     p_done(ft);
     dlclose(dl);
+}
+
+/* Keep the atlas in RAM (best effort, within RLIMIT_MEMLOCK) so text still draws without
+   a page fault when the machine is short of memory and swapping */
+void gfx_fonts_lock(void) {
+    for (int i = 0; i < F_COUNT; i++) {
+        if (g_fonts[i].alpha) (void)mlock(g_fonts[i].alpha, g_fonts[i].alpha_len ? g_fonts[i].alpha_len : 1);
+        if (g_fonts[i].glyphs) (void)mlock(g_fonts[i].glyphs, (size_t)g_fonts[i].count * sizeof(GlyphEntry));
+    }
 }
 
 void gfx_fonts_free(void) {

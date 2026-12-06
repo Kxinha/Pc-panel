@@ -8,6 +8,9 @@
 #include "../tray/icons.h"
 
 #include <errno.h>
+#include <link.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
@@ -108,14 +111,32 @@ static double mono_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-static void set_idle_priority(void) {
-    struct sched_param sp = {.sched_priority = 0};
-    (void)sched_setscheduler(0, SCHED_IDLE, &sp);
-#if defined(__x86_64__)
-    (void)syscall(SYS_ioprio_set, 1, 0, 3 << 13);
-#elif defined(__aarch64__)
-    (void)syscall(30, 1, 0, 3 << 13);
-#endif
+/* Nice 5 for the window and the 1 s reader (the reader thread inherits it), normal
+   scheduler and the matching best effort disk priority. Until 0.10.0 this was SCHED_IDLE
+   plus the idle disk class: those get no time at all while every core or the disk is
+   busy, so the panel stopped updating exactly when the machine was under load. Our work
+   is about 1 ms a second, so a normal weight costs a game nothing. */
+static void set_priority(void) {
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
+}
+
+static int lock_segment(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size; (void)data;
+    /* The first object is the program itself: its code, constants and globals */
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        (void)mlock((void *)(info->dlpi_addr + ph->p_vaddr), ph->p_memsz);
+    }
+    return 1;
+}
+
+/* Best effort, within RLIMIT_MEMLOCK (8 MiB on current systemd): the program image
+   (~0.4 MiB) and the glyph atlas stay in RAM, so the window can still draw without
+   waiting on the disk while the machine swaps. */
+static void lock_hot_memory(void) {
+    dl_iterate_phdr(lock_segment, NULL);
+    gfx_fonts_lock();
 }
 
 /* ---------------- SHM Buffer Management (Lazy single-slot XRGB8888, 0 GPU!) ---------------- */
@@ -645,6 +666,7 @@ int main(int argc, char **argv) {
     app.start_fullscreen = false;
     const char *shot_path = NULL;
     bool toggle_mode = false;
+    double shot_wait = 0;   /* --screenshot after the reader threads ran this many seconds */
     config_paths(&app);
     load_config(&app);
 
@@ -673,11 +695,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--demo") == 0) app.demo_mode = true;
         else if (strcmp(argv[i], "--gaming") == 0) { app.demo_mode = true; app.demo_gaming = true; }
         else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) shot_path = argv[++i];
+        else if (strcmp(argv[i], "--wait") == 0 && i + 1 < argc) shot_wait = atof(argv[++i]);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("pc-panel-monitor %s (100%% Pure C Wayland wl_shm, 0 GPU, 0 Python, 0 Cairo/Pango)\n"
                    "Usage: pc-panel-monitor [--fullscreen|-f] [--windowed|-w] [--output NAME|N]\n"
                    "                        [--theme 0..9] [--mode 0..2] [--no-gpu|--eco] [--toggle]\n"
-                   "                        [--demo] [--gaming] [--screenshot FILE.ppm] [--version]\n"
+                   "                        [--demo] [--gaming] [--screenshot FILE.ppm [--wait SEC]] [--version]\n"
                    "Keys:  1=Monolith  2=Focus  3=Zen  A=Alerts  T=Theme  M=Next Monitor  F/F11=Fullscreen  Q/Esc=Quit\n",
                    VERSION);
             return 0;
@@ -692,6 +715,10 @@ int main(int argc, char **argv) {
         if (app.width == 1600 && app.height == 900) { app.width = 1920; app.height = 1080; }
         if (app.demo_mode) {
             data_fill_demo(&app.tm, app.demo_gaming);
+        } else if (shot_wait > 0) {
+            if (!data_start(&app.tm, !app.no_nvml, -1)) return 1;
+            usleep((useconds_t)(shot_wait * 1e6));
+            data_snapshot(&app.tm);
         } else {
             data_init(&app.tm, !app.no_nvml);
             data_sample(&app.tm);
@@ -713,7 +740,10 @@ int main(int argc, char **argv) {
         render_frame(&g, &app.tm, &app.rs);
         gfx_write_ppm(&g, shot_path);
         free(fb);
-        if (!app.demo_mode) data_shutdown();
+        if (!app.demo_mode) {
+            if (shot_wait > 0) data_stop();
+            else data_shutdown();
+        }
         gfx_fonts_free();
         printf("Rendered %dx%d PPM -> %s (cold=%.2f ms, warm=%.2f ms, pss=%.1f MiB, theme=%s, mode=%d)\n",
                app.width, app.height, shot_path, cold_ms, warm_ms, app.tm.self_mib, render_theme_name(app.rs.theme), (int)app.rs.mode);
@@ -727,7 +757,8 @@ int main(int argc, char **argv) {
     sa_u1.sa_handler = on_usr1; /* no SA_RESTART so poll() wakes instantly */
     sigaction(SIGUSR1, &sa_u1, NULL);
     if (!app.demo_mode && !acquire_instance(&app, toggle_mode)) return 0;
-    set_idle_priority();
+    set_priority();
+    lock_hot_memory();
 
     app.dpy = wl_display_connect(NULL);
     if (!app.dpy) {
@@ -765,22 +796,25 @@ int main(int argc, char **argv) {
     wl_surface_commit(app.wl_surf);
     wl_display_flush(app.dpy);
 
-    /* Initial direct kernel + NVML sample */
+    /* Readings come from data.c threads, one a second; each one writes to efd. The demo
+       only needs a clock tick. */
+    int efd = app.demo_mode ? timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)
+                            : eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return 1;
     if (app.demo_mode) {
         data_fill_demo(&app.tm, app.demo_gaming);
-    } else {
-        data_init(&app.tm, !app.no_nvml);
-        data_sample(&app.tm);
-        usleep(120000);
-        data_sample(&app.tm);
-        data_update_self_rss(&app.tm);
+        set_timer(efd, DATA_PERIOD_S);
+    } else if (!data_start(&app.tm, !app.no_nvml, efd)) {
+        fprintf(stderr, "pc-panel-monitor: cannot start the reader threads\n");
+        return 1;
     }
-
-    /* 5 s between readings when idle, 2 s while a game runs */
-    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    double period = app.tm.game_active ? 2.0 : 5.0;
-    app.tm.passo = period;
-    set_timer(tfd, period);
+    double self_mib = 0;
+    if (!app.demo_mode) {
+        data_update_self_rss(&app.tm);
+        self_mib = app.tm.self_mib;
+    }
+    double draw_ms = 0;
+    app.tm.passo = DATA_PERIOD_S;
     int wl_fd = wl_display_get_fd(app.dpy);
     int ticks = 0;
     double t_self = mono_ms();
@@ -809,7 +843,7 @@ int main(int argc, char **argv) {
 
         struct pollfd fds[2] = {
             { .fd = wl_fd, .events = POLLIN },
-            { .fd = tfd,   .events = POLLIN }
+            { .fd = efd,   .events = POLLIN }
         };
         int r = poll(fds, 2, -1);
         if (r < 0) {
@@ -829,35 +863,33 @@ int main(int argc, char **argv) {
         }
         if (fds[1].revents & POLLIN) {
             uint64_t exp = 0;
-            (void)read(tfd, &exp, sizeof(exp));
+            (void)!read(efd, &exp, sizeof(exp));
             ticks++;
             if (app.demo_mode) {
                 app.tm.t = (double)time(NULL);
-            } else {
-                data_sample(&app.tm);
+                app.dirty = true;
+            } else if (data_snapshot(&app.tm)) {
                 if (!app.tm.nalerts) app.rs.alert_details = false;
                 /* Own footprint and draw time change every frame; show them once a minute
                    so those two numbers alone never force a redraw */
                 if (ticks == 1 || mono_ms() - t_self >= 60000.0) {
                     t_self = mono_ms();
                     data_update_self_rss(&app.tm);
-                    app.tm.draw_ms = app.last_draw_ms;
+                    self_mib = app.tm.self_mib;
+                    draw_ms = app.last_draw_ms;
                 }
-                double want = app.tm.game_active ? 2.0 : 5.0;
-                if (want != period) {
-                    period = want;
-                    set_timer(tfd, period);
-                }
-                app.tm.passo = period;
+                app.tm.self_mib = self_mib;
+                app.tm.draw_ms = draw_ms;
+                app.tm.passo = DATA_PERIOD_S;
+                app.dirty = true;
             }
-            app.dirty = true;
         }
     }
 
-    close(tfd);
+    if (!app.demo_mode) data_stop();
+    close(efd);
     slot_destroy(&app.slots[0]);
     slot_destroy(&app.slots[1]);
-    if (!app.demo_mode) data_shutdown();
     gfx_fonts_free();
     if (app.xkb_st) xkb_state_unref(app.xkb_st);
     if (app.xkb_map) xkb_keymap_unref(app.xkb_map);

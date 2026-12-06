@@ -440,6 +440,7 @@ static void draw_scope_body(Gfx *g, const Palette *p, const Telemetry *tm,
 
         double pts_x[MAX_HIST], pts_y[MAX_HIST];
         int npts = 0;
+        int bcol = -1, bn = 0;      /* 2 px column of the last kept points and how many */
         double prev_t = -1;
 
         for (int i = 0; i <= tm->nhist; i++) {
@@ -455,7 +456,27 @@ static void draw_scope_body(Gfx *g, const Palette *p, const Telemetry *tm,
                     double xx = px0 + (tt - t0) / jan * pw;
                     double yy = py0 + ph - (cl - lo) / (hi - lo) * ph;
                     if (!brk) {
-                        pts_x[npts] = xx; pts_y[npts] = yy; npts++;
+                        /* One reading a second gives ~1.5 points per pixel. Within each 2 px
+                           column keep only the lowest and highest point (in time order) and
+                           the newest one, so every peak stays and the line costs a third */
+                        int col = (int)floor((xx - px0) * 0.5);
+                        if (npts >= 2 && col == bcol && bn >= 2) {
+                            int lo_i = npts - 2, hi_i = npts - 1;   /* the column's two kept points */
+                            double ylo = fmax(pts_y[lo_i], pts_y[hi_i]), yhi = fmin(pts_y[lo_i], pts_y[hi_i]);
+                            if (yy > ylo || yy < yhi) {
+                                /* new extreme: drop whichever kept point is now inside the range */
+                                bool drop_first = yy > ylo ? pts_y[lo_i] < pts_y[hi_i] ? false : true
+                                                           : pts_y[lo_i] > pts_y[hi_i] ? false : true;
+                                if (drop_first) { pts_x[lo_i] = pts_x[hi_i]; pts_y[lo_i] = pts_y[hi_i]; }
+                                pts_x[hi_i] = xx; pts_y[hi_i] = yy;
+                            } else if (i + 1 == tm->nhist) {
+                                pts_x[npts] = xx; pts_y[npts] = yy; npts++;   /* newest point, for the dot */
+                            }
+                        } else {
+                            if (col != bcol) { bcol = col; bn = 0; }
+                            pts_x[npts] = xx; pts_y[npts] = yy; npts++;
+                            bn++;
+                        }
                         prev_t = tt;
                     }
                 }
@@ -476,6 +497,7 @@ static void draw_scope_body(Gfx *g, const Palette *p, const Telemetry *tm,
                 }
                 npts = 0;
                 prev_t = -1;
+                bcol = -1; bn = 0;
                 if (i < tm->nhist) {
                     double v = tr->fn(&tm->hist[i]);
                     if (!isnan(v) && v >= 0 && tm->hist[i].t >= t0) {
@@ -811,7 +833,15 @@ static void draw_gpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     const double pad = 16.0;
     double ix = x + pad, iy = y + 12, iw = w - pad * 2;
     const char *st = !tm->gpu_ok ? "ECO" : tm->nv_gpu == 3 ? "CRIT" : tm->nv_gpu == 2 ? "HIGH" : tm->nv_gpu == 1 ? "WARN" : "OK";
-    draw_bay_header(g, p, ix, iy, iw, p->gpu, "GRAPHICS", tm->gpu_name[0] ? tm->gpu_name : "GPU OFF (--no-gpu)", st, tm->nv_gpu);
+    int snv = tm->nv_gpu;
+    char stale[24];
+    /* The graphics card is read by the background thread: say so when its values lag */
+    if (tm->gpu_ok && tm->bg_age > 4.0 && tm->nv_gpu < 2) {
+        snprintf(stale, sizeof(stale), "%.0fs OLD", tm->bg_age);
+        st = stale;
+        snv = 1;
+    }
+    draw_bay_header(g, p, ix, iy, iw, p->gpu, "GRAPHICS", tm->gpu_name[0] ? tm->gpu_name : "GPU OFF (--no-gpu)", st, snv);
 
     double top_y = iy + 26;
     if (focus && (w < 420 || h < 270)) {
@@ -1291,7 +1321,10 @@ static void draw_progs_bay(Gfx *g, const Palette *p, const Telemetry *tm,
                            double x, double y, double w, double h) {
     const double pad = 16.0;
     double ix = x + pad, iy = y + 12, iw = w - pad * 2;
-    draw_bay_header(g, p, ix, iy, iw, p->ram, "TOP PROCESSES", NULL, NULL, 0);
+    char age[24] = "";
+    if (tm->procs_age > PROCS_PERIOD_S * 3 + 1)
+        snprintf(age, sizeof(age), "%.0fs OLD", tm->procs_age);
+    draw_bay_header(g, p, ix, iy, iw, p->ram, "TOP PROCESSES", NULL, age, age[0] ? 1 : 0);
 
     double cy = iy + 28;
     double gap = 16.0;
@@ -1355,7 +1388,7 @@ static void draw_system_bay(Gfx *g, const Palette *p, const Telemetry *tm,
         {"RENDER ENGINE",   "Pure C 2D · wl_shm",         p->cpu},
         {"GPU CONTEXT",     "0 MiB (CPU only)",           p->ok},
         {"PYTHON / WEB",    "NONE (0 B)",                 p->ok},
-        {"SCHEDULER",       "SCHED_IDLE + IOPRIO",        p->ink2},
+        {"SCHEDULER",       "1 s · NICE 5 · BG 19",       p->ink2},
         {"NET SESSION",     net_s,                        p->net_rx},
         {"FRAME TIME",      draw_s,                       p->ink},
         {"TOTAL FOOTPRINT", ram_s,                        p->ok}

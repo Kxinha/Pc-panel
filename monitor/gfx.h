@@ -63,6 +63,7 @@ enum {
 
 /* Bake compact alpha glyph atlas once via dlopen(libfreetype), then unload libfreetype */
 void gfx_fonts_init(void);
+void gfx_fonts_lock(void);
 void gfx_fonts_free(void);
 
 void gfx_init(Gfx *g, uint32_t *px, int w, int h);

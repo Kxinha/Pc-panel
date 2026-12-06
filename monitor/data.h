@@ -4,7 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define MAX_HIST 360
+/* One reading a second; charts span 10 minutes */
+#define DATA_PERIOD_S 1.0
+#define PROCS_PERIOD_S 3.0
+#define MAX_HIST 660
 #define MAX_CORES 64
 #define MAX_TEMPS 16
 #define MAX_FANS 12
@@ -90,6 +93,8 @@ typedef struct {
     double passo;
     double t;
     double sample_mono; /* monotonic seconds at the last live sample */
+    double bg_age;      /* seconds since the background reader (GPU, sensors) last finished */
+    double procs_age;   /* seconds since the process list was read */
 
     /* Self footprint */
     double self_mib;
@@ -237,6 +242,11 @@ typedef struct {
 } Telemetry;
 
 void data_init(Telemetry *tm, bool enable_nvml);
+/* Readers in their own threads: a 1 s one that never waits on hardware and a background
+   one (nice 19) for everything that can. notify_fd (an eventfd) gets a write per reading. */
+bool data_start(Telemetry *tm, bool enable_nvml, int notify_fd);
+bool data_snapshot(Telemetry *dst);
+void data_stop(void);
 void data_shutdown(void);
 void data_sample(Telemetry *tm);
 void data_evaluate_alerts(Telemetry *tm);
