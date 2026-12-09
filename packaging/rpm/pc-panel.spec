@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.12.0
+Version:        0.13.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -41,6 +41,11 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Wed Dec 09 2026 PC Panel contributors - 0.13.0-1
+- Tray icon freeze-risk watchdog and animated alerts (CPU, RAM, memory/CPU/IO stalls, disk
+  saturation, GPU temperature and VRAM) with part badges (C, R, V, G, D) at ~0.54 MiB PSS
+- Choice to keep running in the tray or quit completely when the monitor window closes, plus
+  toggleable alert animation and --open launch mode for app menus
 * Sun Dec 06 2026 PC Panel contributors - 0.12.0-1
 - Disk saturation and storage wait alerts: tinted disk row, busy badge with request time,
   the program moving the most data, and disks shown on narrow windows while saturated

@@ -89,9 +89,17 @@ while a disk is saturated).
 | `Esc` | Leave full screen, or close |
 | `Q` | Close |
 
-The tray menu has **Open/Close monitor**, **Switch display**, **Eco mode** (no NVIDIA library,
-about 7 MiB, graphics card readings off), **Start with system** and **Quit**. Choices are saved in
-`~/.config/pc-panel/monitor.conf`.
+The tray menu has **Open/Close monitor**, **Switch display**, **Eco mode** (no NVIDIA library in
+the window, no NVIDIA probe in the tray), **Keep in tray when the window closes** (on by default;
+turn off to quit completely when closing the window), **Animate alerts** (pulses the icon with a
+`C`/`R`/`V`/`G`/`D` part badge on CPU, RAM, VRAM, GPU or disk freeze risks), **Start with system**
+and **Quit**. Window choices are saved in `~/.config/pc-panel/monitor.conf` and tray choices in
+`~/.config/pc-panel/tray.conf`.
+
+With the window closed, the tray keeps watching CPU, RAM, memory/CPU/IO stalls (PSI), disks, GPU
+temperature and VRAM every 2 s (~0.54 MiB PSS, 0.00 % CPU, 0.50 wakeups/s; NVIDIA is probed in a
+short-lived child every 20 s so NVML stays out of the tray's RAM). While the window is open, the
+tray pauses its own readings and animates from the window's alerts.
 
 ## Cost
 
@@ -156,9 +164,9 @@ health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--ga
 ## Layout of this repository
 
 ```
-monitor/                     the monitor window (C: Wayland, data, 2D renderer, layout)
-tray/pc-panel-tray.c         the tray icon (C, sd-bus)
-tests/partial-redraw.c       partial redraw against full redraw, pixel for pixel
+monitor/                     the monitor window (C: Wayland, data, alerts, 2D renderer, layout)
+tray/                        the tray icon (C, sd-bus, lightweight watchdog, animated icon)
+tests/                       alert rules, tray icon frames, partial redraw and isolated tray tests
 install.sh                   quick installer
 packaging/                   Arch, RPM and AppImage recipes
 ```

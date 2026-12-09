@@ -118,5 +118,25 @@ int main(void) {
     tm.ndisks = 0;
     sample(&tm, 152);
     assert(tm.nalerts == 0 && tm.io_disk == -1);
+
+    /* Memory and CPU starvation (PSI) */
+    tm.ram_psi_full = 4.9;
+    tm.cpu_psi = 49.9;
+    sample(&tm, 160);
+    assert(tm.nalerts == 0 && tm.nv_ram == 0 && tm.nv_cpu == 0);
+    tm.ram_psi_full = 5;
+    tm.cpu_psi = 50;
+    sample(&tm, 161);
+    assert(tm.nalerts == 2 && tm.nv_ram == 1 && tm.nv_cpu == 1);
+    assert(find(&tm, "PC waiting on memory 5%")->kind == ALERT_RAM_STALL);
+    assert(find(&tm, "PC waiting on CPU 50%")->kind == ALERT_CPU_STALL);
+    tm.ram_psi_full = 30;
+    tm.cpu_psi = 90;
+    sample(&tm, 162);
+    assert(tm.nalerts == 2 && tm.nv_ram == 3 && tm.nv_cpu == 3 && tm.worst_nv == 3);
+    tm.ram_psi_full = 0;
+    tm.cpu_psi = 0;
+    sample(&tm, 163);
+    assert(tm.nalerts == 0 && tm.nv_ram == 0 && tm.nv_cpu == 0);
     puts("Alert ordering, limits, elapsed times and recovery passed");
 }

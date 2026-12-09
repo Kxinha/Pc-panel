@@ -94,6 +94,7 @@ typedef struct {
     bool no_nvml;
     char conf_path[PATH_MAX];
     char pid_path[PATH_MAX];
+    char alerts_path[PATH_MAX];
     int lock_fd;
 
     Telemetry tm;
@@ -251,6 +252,8 @@ static void config_paths(App *app) {
     const char *run = getenv("XDG_RUNTIME_DIR");
     snprintf(app->pid_path, sizeof(app->pid_path), "%s/pc-panel/monitor.pid",
              (run && *run == '/') ? run : "/tmp");
+    snprintf(app->alerts_path, sizeof(app->alerts_path), "%s/pc-panel/alerts",
+             (run && *run == '/') ? run : "/tmp");
 }
 
 static void load_config(App *app) {
@@ -319,6 +322,34 @@ static bool acquire_instance(App *app, bool toggle_existing) {
     }
     app->lock_fd = fd;
     return true;
+}
+
+/* The tray icon animates on the same alerts the window shows: one small file in
+   $XDG_RUNTIME_DIR/pc-panel (tmpfs), rewritten when an alert starts, changes or ends, and
+   every 3 s while the window runs, so the tray knows the window reads for it (it pauses its
+   own readings). Line 1 = worst level, then "kind level text" per alert. */
+static void publish_alerts(const App *app, double now_ms) {
+    static char last[1200];
+    static double t_last;
+    if (app->lock_fd < 0 || !app->alerts_path[0]) return;
+    char buf[1200];
+    int n = snprintf(buf, sizeof(buf), "%d\n", app->tm.worst_nv);
+    for (int i = 0; i < app->tm.nalerts && n > 0 && n < (int)sizeof(buf); i++) {
+        const AlertItem *a = &app->tm.alerts[i];
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%d %d %s\n", a->kind, a->nv, a->text);
+    }
+    if (n <= 0 || n >= (int)sizeof(buf)) return;
+    if (strcmp(buf, last) == 0 && now_ms - t_last < 3000.0) return;
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof(tmp), "%.4090s.new", app->alerts_path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    bool ok = write(fd, buf, (size_t)n) == n;
+    close(fd);
+    if (ok && rename(tmp, app->alerts_path) == 0) {
+        memcpy(last, buf, (size_t)n + 1);
+        t_last = now_ms;
+    } else unlink(tmp);
 }
 
 static struct wl_output *resolve_output(App *app) {
@@ -882,6 +913,7 @@ int main(int argc, char **argv) {
                 app.tm.draw_ms = draw_ms;
                 app.tm.passo = DATA_PERIOD_S;
                 app.dirty = true;
+                publish_alerts(&app, mono_ms());
             }
         }
     }
@@ -901,6 +933,7 @@ int main(int argc, char **argv) {
     if (app.xdg_surf) xdg_surface_destroy(app.xdg_surf);
     if (app.wl_surf) wl_surface_destroy(app.wl_surf);
     if (app.lock_fd >= 0) {
+        if (app.alerts_path[0]) unlink(app.alerts_path);
         unlink(app.pid_path);
         close(app.lock_fd);
     }
