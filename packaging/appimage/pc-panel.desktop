@@ -2,8 +2,8 @@
 Type=Application
 Name=PC Panel
 GenericName=System Monitor
-Comment=Local web dashboard to monitor and control this PC
-Exec=pc-panel-tray
+Comment=Native 2D hardware monitor for Linux (pure C Wayland, zero browser)
+Exec=pc-panel-tray --open
 Icon=pc-panel
 Terminal=false
 Categories=System;Monitor;

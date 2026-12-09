@@ -61,7 +61,8 @@ if [ -x "$SRC/bin/pc-panel-tray" ] && [ "$("$SRC/bin/pc-panel-tray" --version 2>
     TRAY="$SRC/bin/pc-panel-tray"
 elif command -v cc >/dev/null && [ -f /usr/include/systemd/sd-bus.h ]; then
     OUT_TRAY="$(mktemp)"
-    if cc -O3 -DVERSION="\"$V\"" -o "$OUT_TRAY" "$SRC/tray/pc-panel-tray.c" -lsystemd 2>/dev/null; then
+    if cc -O3 -DVERSION="\"$V\"" -o "$OUT_TRAY" "$SRC/tray/pc-panel-tray.c" "$SRC/tray/watch.c" "$SRC/tray/icon.c" \
+          "$SRC/monitor/alerts.c" -lsystemd -lm -ldl 2>/dev/null; then
         TRAY="$OUT_TRAY"
     fi
 fi
@@ -74,7 +75,7 @@ elif command -v cc >/dev/null && command -v pkg-config >/dev/null; then
     OUT_MON="$(mktemp)"
     if cc -O3 -DVERSION="\"$V\"" $(pkg-config --cflags freetype2 2>/dev/null || true) \
           -o "$OUT_MON" \
-          "$SRC/monitor/main.c" "$SRC/monitor/data.c" "$SRC/monitor/gfx.c" "$SRC/monitor/render.c" \
+          "$SRC/monitor/main.c" "$SRC/monitor/data.c" "$SRC/monitor/alerts.c" "$SRC/monitor/gfx.c" "$SRC/monitor/render.c" \
           "$SRC/monitor/proto/xdg-shell-protocol.c" "$SRC/monitor/proto/xdg-decoration-protocol.c" \
           "$SRC/monitor/proto/xdg-toplevel-icon-protocol.c" \
           -lwayland-client -lxkbcommon -lm -ldl 2>/dev/null; then

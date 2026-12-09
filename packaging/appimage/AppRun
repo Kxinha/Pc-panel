@@ -3,6 +3,6 @@
 # With arguments, or where the tray icon cannot run, it runs the monitor window directly.
 HERE="$(dirname "$(readlink -f "$0")")"
 if [ $# -eq 0 ] && "$HERE/usr/bin/pc-panel-tray" --version >/dev/null 2>&1; then
-    exec "$HERE/usr/bin/pc-panel-tray"
+    exec "$HERE/usr/bin/pc-panel-tray" --open
 fi
 exec "$HERE/usr/bin/pc-panel-monitor" "$@"

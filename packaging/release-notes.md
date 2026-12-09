@@ -1,3 +1,48 @@
+## 0.13.0: tray icon watchdog and animated freeze-risk alerts
+
+The tray icon now watches for everything that can freeze a Linux desktop even while the monitor
+window is closed, with animated alerts and a choice of whether closing the window keeps the app in
+the tray or quits it completely. Built to stay virtually invisible on low-end PCs.
+
+- **Choose close behavior.** Tick or untick **Keep in tray when the window closes** in the tray
+  menu (saved in `~/.config/pc-panel/tray.conf`). When on (default), closing the window leaves the
+  lightweight tray icon watching in the background; when off, closing the window (`X`, `Q`, `Esc`)
+  quits both the window and the tray icon cleanly.
+- **Animated tray icon with part badges.** When an alert triggers, the tray icon shifts to amber
+  (warning), orange (high) or red (critical), pulses around its rim, and displays a corner badge
+  naming the component in trouble: `C` (CPU), `R` (RAM / memory stall / swap file), `V` (VRAM),
+  `G` (GPU temperature), or `D` (disk saturation / I/O stall). Warnings pulse for 8 s and settle;
+  high alerts pulse at 3 FPS; critical alerts pulse at 5 FPS and raise `NeedsAttention` so hidden
+  tray drawers surface the icon. Toggleable via **Animate alerts** in the menu.
+- **All desktop-freeze risks watched** (shared rules between the window and the tray):
+  - **RAM & memory starvation**: usage at 82 / 88 / 94 %, regular swap file usage, and kernel PSI
+    memory full stall (`/proc/pressure/memory` `full avg10` at 5 / 15 / 30 % — "PC waiting on memory").
+  - **Disk saturation & I/O stalls**: disk busy share >= 90 / 98 % and >= 100 ms average wait, plus
+    `/proc/pressure/io` `full avg10` at 10 / 25 / 50 % ("PC waiting on disk").
+  - **CPU heat, load & starvation**: CPU temperature >= 85 / 92 °C, load >= 95 %, and kernel PSI
+    CPU starvation (`/proc/pressure/cpu` `some avg10` at 50 / 75 / 90 % — "PC waiting on CPU").
+  - **GPU heat & VRAM**: GPU temperature >= 80 / 86 °C and VRAM >= 88 / 94 % (sysfs for AMD/Intel
+    GPUs without loading extra libraries; short-lived child probe for NVIDIA every 20 s — or 5 s
+    when near limits — so the ~22 MiB NVML library is never kept resident in the tray; disabled in
+    Eco mode).
+- **Zero duplicate work while the window is open.** The monitor window writes its active alerts to
+  `$XDG_RUNTIME_DIR/pc-panel/alerts` (tmpfs) on change and every 3 s; the tray pauses its own
+  sampling and animates from that file until the window closes.
+- **App menu launch (`--open`).** Opening PC Panel from the application menu or AppImage now always
+  opens the monitor window instead of accidentally toggling it closed; autostart still starts
+  quietly in the tray when "Keep in tray" is enabled.
+- **Measured cost (isolated D-Bus session, `-O3`)**:
+  - Idle watching (Eco / non-NVIDIA): **0.54 MiB PSS**, **0.000 % CPU**, **0.50 wakeups/s** (one
+    reading every 2 s from persistent open `/proc` & `/sys` fds via `pread`).
+  - Idle watching with NVIDIA probe every 20 s: **0.54 MiB PSS**, **0.000 % CPU**, **0.56 wakeups/s**.
+  - Critical alert animating at 5 FPS (with tray host fetching `IconPixmap`): **0.60 MiB PSS**,
+    **0.000 % CPU**, **9.31 wakeups/s** (~87 µs to render all 4 icon sizes, cached per frame).
+- **Tested** in isolated environments: unit tests (`tests/alerts.c`, `tests/tray-icon.c`,
+  `tests/partial-redraw.c`), isolated private `dbus-run-session` integration suite
+  (`tests/tray-isolated.py`) covering keep-in-tray on/off, all alert levels/animations, menu toggles
+  and clean quit, AddressSanitizer + UndefinedBehaviorSanitizer passes, and headless `kwin_wayland`
+  real monitor + tray handoff.
+
 ## 0.12.0: a disk at 100 % can not hide anymore
 
 A PC can freeze with every meter far from 100 %: the processor idle, RAM free, and the system disk

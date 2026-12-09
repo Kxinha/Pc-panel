@@ -17,8 +17,8 @@
 #define GPU_CRIT_C 86
 
 typedef enum {
-    ALERT_CPU_TEMP, ALERT_CPU_LOAD, ALERT_GPU_TEMP, ALERT_VRAM, ALERT_RAM,
-    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, ALERT_DISK_BUSY, ALERT_IO_STALL, MAX_ALERTS
+    ALERT_CPU_TEMP, ALERT_CPU_LOAD, ALERT_CPU_STALL, ALERT_GPU_TEMP, ALERT_VRAM, ALERT_RAM,
+    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, ALERT_DISK_BUSY, ALERT_IO_STALL, ALERT_RAM_STALL, MAX_ALERTS
 } AlertKind;
 
 typedef struct {
@@ -86,6 +86,7 @@ typedef struct {
     char limit[64];
     double since;
     int nv;
+    int kind;   /* AlertKind */
 } AlertItem;
 
 typedef struct {
@@ -150,6 +151,7 @@ typedef struct {
     double swap_file_kb; /* used in regular swap files only; NaN if unavailable */
     double ram_swap_mibs;
     double ram_psi;
+    double ram_psi_full;  /* % of time every task waited on memory (PSI memory full avg10) */
     int nv_ram;
 
     /* Network */

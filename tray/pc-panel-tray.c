@@ -1,13 +1,19 @@
-/* pc-panel-tray: ultra-lightweight tray icon for PC Panel (100% Pure C, ZERO Python, ZERO browser).
+/* pc-panel-tray: lightweight tray icon for PC Panel (pure C on sd-bus).
  *
  * Left click opens or closes the pure C 2D Wayland monitor (pc-panel-monitor).
- * When the monitor is closed, ONLY this ~0.5 MiB tray icon stays resident at 0.00% CPU / 0 MiB GPU.
+ * With the window closed, the tray keeps watching what can freeze the desktop (CPU, RAM and
+ * memory stalls, disks and storage stalls, GPU heat, VRAM) every 2 s (tray/watch.c) and
+ * animates its icon on an alert. With the window open it shows the window's own alerts.
  *
  * Menu:
- *   Open / Close monitor   launches or closes the native 2D C monitor
- *   Eco mode (no NVML)     switches between full RTX telemetry (~33 MiB) and ultra-low ~7 MiB mode
- *   Start with system      starts this tray icon automatically on login
- *   Quit                   closes the monitor (if open) and exits the tray icon (0 B total)
+ *   (status)                     worst alert now, or "No freeze risk"
+ *   Open / Close monitor         launches or closes the native 2D C monitor
+ *   Switch display               moves the monitor to the next screen
+ *   Eco mode (no NVML)           no NVIDIA library in the window, no NVIDIA probe in the tray
+ *   Keep in tray when closed     closing the window leaves the tray watching; off = closing quits
+ *   Animate alerts               pulse the icon while an alert is on
+ *   Start with system            starts this tray icon automatically on login
+ *   Quit                         closes the monitor (if open) and exits the tray icon
  *
  * MIT license.
  */
@@ -15,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -23,12 +30,21 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
-#include "icons.h"
+#include "icon.h"
+#include "watch.h"
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
 
 #ifndef VERSION
 #define VERSION "dev"
@@ -38,13 +54,16 @@
 #define MENU_PATH "/MenuBar"
 #define SNI_IFACE "org.kde.StatusNotifierItem"
 #define MENU_IFACE "com.canonical.dbusmenu"
+#define APP_PATH "/io/github/gabrielmf1998/PcPanel"
 
-enum { M_ROOT, M_MONITOR, M_SWITCH_OUT, M_ECO, M_SEP1, M_AUTOSTART, M_SEP2, M_QUIT, M_COUNT };
+enum { M_ROOT, M_STATUS, M_SEP0, M_MONITOR, M_SWITCH_OUT, M_ECO, M_SEP1, M_KEEP, M_ANIM, M_AUTOSTART, M_SEP2,
+       M_QUIT, M_COUNT };
 
 static sd_bus *bus;
 static sd_event *ev;
 static char self_path[PATH_MAX], self_dir[PATH_MAX], monitor_path[PATH_MAX], icons_dir[PATH_MAX];
 static char cfg_dir[PATH_MAX], conf_file[PATH_MAX], autostart_file[PATH_MAX], monitor_pid_file[PATH_MAX];
+static char tray_conf[PATH_MAX], alerts_file[PATH_MAX];
 static int monitor_open;
 static uint32_t revision = 1;
 static struct stat st_self;
@@ -55,25 +74,6 @@ static void reset_child(void)
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
-}
-
-static void spawn_detached(char *const argv[])
-{
-    pid_t p = fork();
-    if (p == 0) {
-        reset_child();
-        setsid();
-        if (fork() == 0) {
-            int n = open("/dev/null", O_RDWR);
-            if (n >= 0) { dup2(n, 0); dup2(n, 1); dup2(n, 2); if (n > 2) close(n); }
-            execvp(argv[0], argv);
-            _exit(127);
-        }
-        _exit(0);
-    }
-    if (p > 0)
-        while (waitpid(p, NULL, 0) < 0 && errno == EINTR)
-            ;
 }
 
 static void emit_menu(void)
@@ -101,23 +101,131 @@ static pid_t monitor_running_pid(void)
     return (p > 1 && kill(p, 0) == 0) ? p : 0;
 }
 
+/* ------------------------------------------------------------------ tray settings */
+
+static int keep_in_tray = 1, animate = 1;
+
+static void load_tray_conf(void)
+{
+    FILE *f = fopen(tray_conf, "r");
+    if (!f) return;
+    char line[96];
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "keep_in_tray=", 13)) keep_in_tray = atoi(line + 13) != 0;
+        else if (!strncmp(line, "animate=", 8)) animate = atoi(line + 8) != 0;
+    }
+    fclose(f);
+}
+
+static void save_tray_conf(void)
+{
+    mkdir(cfg_dir, 0755);
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.new", tray_conf);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "keep_in_tray=%d\nanimate=%d\n", keep_in_tray, animate);
+    if (fclose(f) == 0) rename(tmp, tray_conf);
+    else unlink(tmp);
+}
+
+/* ------------------------------------------------------------------ the monitor window */
+
+/* The running window is watched through a pidfd: when it closes by itself (X, Esc, Q) and
+   "Keep in tray" is off, the tray quits with it. A close the tray asked for does not count. */
+static struct {
+    pid_t pid;
+    int fd;
+    sd_event_source *src;
+    int expected;   /* the tray closed it (toggle, Eco relaunch, Quit) */
+} mon = {0, -1, NULL, 0};
+
+static void emit_tip(void);
+
+static void unwatch_monitor(void)
+{
+    if (mon.src) sd_event_source_disable_unref(mon.src);
+    if (mon.fd >= 0) close(mon.fd);
+    mon.src = NULL;
+    mon.fd = -1;
+    mon.pid = 0;
+    mon.expected = 0;
+}
+
+static int monitor_exited(sd_event_source *s, int fd, uint32_t revents, void *u)
+{
+    (void)s; (void)revents; (void)u;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    /* Reaps it when it is our child; otherwise (started before a re-exec, or by hand) ECHILD */
+    int ours = waitid((idtype_t)P_PIDFD, (id_t)fd, &si, WEXITED | WNOHANG) == 0 && si.si_pid != 0;
+    int by_user = !mon.expected && (!ours || (si.si_code == CLD_EXITED && si.si_status == 0));
+    unwatch_monitor();
+    monitor_open = 0;
+    emit_tip();
+    emit_menu();
+    if (by_user && !keep_in_tray) sd_event_exit(ev, 0);
+    return 0;
+}
+
+static void watch_monitor(pid_t p)
+{
+    if (p <= 0 || p == mon.pid) return;
+    unwatch_monitor();
+    int fd = (int)syscall(SYS_pidfd_open, p, 0);
+    if (fd < 0) return;   /* kernel < 5.3: no automatic quit, everything else works */
+    mon.pid = p;
+    mon.fd = fd;
+    if (sd_event_add_io(ev, &mon.src, fd, EPOLLIN, monitor_exited, NULL) < 0) unwatch_monitor();
+}
+
+static void spawn_monitor(void)
+{
+    if (access(monitor_path, X_OK) != 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        reset_child();
+        setsid();
+        int n = open("/dev/null", O_RDWR);
+        if (n >= 0) { dup2(n, 0); dup2(n, 1); dup2(n, 2); if (n > 2) close(n); }
+        execl(monitor_path, monitor_path, (char *)NULL);
+        _exit(127);
+    }
+    if (p > 0) {
+        watch_monitor(p);
+        monitor_open = 1;
+    }
+}
+
 static void close_monitor(void)
 {
     pid_t p = monitor_running_pid();
+    if (p <= 0 && mon.pid > 0 && kill(mon.pid, 0) == 0) p = mon.pid;
     if (p > 0) {
+        if (p == mon.pid) mon.expected = 1;
         kill(p, SIGTERM);
         for (int i = 0; i < 20; i++) {
-            if (kill(p, 0) != 0) break;
+            /* a child of ours stays a zombie (kill() still works) until reaped */
+            pid_t w = waitpid(p, NULL, WNOHANG);
+            if (w == p || (w < 0 && kill(p, 0) != 0)) break;
             nanosleep(&(struct timespec){0, 25000000}, NULL);
         }
+        if (p == mon.pid && kill(p, 0) != 0) unwatch_monitor();
     }
     monitor_open = 0;
 }
 
 static int eco_mode_on(void)
 {
+    static struct timespec seen;
+    static ino_t seen_ino;
+    static int cached, have;
+    struct stat st;
+    if (stat(conf_file, &st) != 0) { have = 0; return 0; }
+    if (have && st.st_ino == seen_ino && st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec)
+        return cached;
     FILE *f = fopen(conf_file, "r");
-    if (!f) return 0;
+    if (!f) { have = 0; return 0; }
     char line[128];
     int eco = 0;
     while (fgets(line, sizeof line, f)) {
@@ -125,6 +233,10 @@ static int eco_mode_on(void)
             eco = atoi(line + 4) != 0;
     }
     fclose(f);
+    seen = st.st_mtim;
+    seen_ino = st.st_ino;
+    cached = eco;
+    have = 1;
     return eco;
 }
 
@@ -154,43 +266,275 @@ static void set_eco_mode(int on)
         if (fclose(f) == 0) rename(tmp, conf_file);
         else unlink(tmp);
     }
+    if (on) watch_clear_nvidia();
     /* If monitor is open, relaunch so NVML is cleanly loaded/unloaded */
     if (monitor_running_pid() > 0) {
         close_monitor();
-        char *argv[] = {monitor_path, NULL};
-        spawn_detached(argv);
-        monitor_open = 1;
+        spawn_monitor();
     }
-    sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewToolTip", "");
+    emit_tip();
     emit_menu();
 }
 
 static void open_or_toggle_monitor(int toggle)
 {
-    if (toggle && monitor_running_pid() > 0) {
-        close_monitor();
-        sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewToolTip", "");
-        emit_menu();
-        return;
+    pid_t p = monitor_running_pid();
+    if (p <= 0 && mon.pid > 0 && kill(mon.pid, 0) == 0) p = mon.pid;
+    if (p > 0) {
+        if (toggle) close_monitor();
+    } else {
+        spawn_monitor();
     }
-    if (access(monitor_path, X_OK) != 0)
-        return;
-    char *argv[] = {monitor_path, NULL};
-    spawn_detached(argv);
-    monitor_open = 1;
-    sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewToolTip", "");
+    emit_tip();
     emit_menu();
 }
 
 static int refresh_state(void)
 {
-    int mon = monitor_running_pid() > 0;
-    if (mon == monitor_open)
+    pid_t p = monitor_running_pid();
+    if (p > 0) watch_monitor(p);
+    int mon_on = p > 0;
+    if (mon_on == monitor_open)
         return 0;
-    monitor_open = mon;
-    sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewToolTip", "");
+    monitor_open = mon_on;
+    emit_tip();
     emit_menu();
     return 1;
+}
+
+/* ------------------------------------------------------------------ alerts and animation */
+
+static Telemetry tm;               /* the tray's own readings (only the fields watch.c fills) */
+static struct {
+    int level;                     /* worst of the freeze alerts, 0..3 */
+    char badge;                    /* part of the worst one: C R V G D */
+    char tip[640];                 /* one alert per line */
+    char status[100];              /* first menu line */
+    double onset;                  /* when level or badge last changed */
+    int from_window;               /* readings come from the open window */
+} cur;
+static char menu_status_sent[100];
+static int frame;                  /* animation frame */
+static sd_event_source *tick_src, *anim_src, *probe_src;
+static int probe_fd = -1;
+static double probe_started, next_probe;
+static int used_window;
+
+static double mono_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* Network and headset battery are in the window; they cannot freeze the desktop */
+static char badge_of(int kind)
+{
+    switch (kind) {
+    case ALERT_CPU_TEMP: case ALERT_CPU_LOAD: case ALERT_CPU_STALL: return 'C';
+    case ALERT_GPU_TEMP: return 'G';
+    case ALERT_VRAM: return 'V';
+    case ALERT_RAM: case ALERT_RAM_STALL: case ALERT_SWAP_FILE: return 'R';
+    case ALERT_DISK_BUSY: case ALERT_IO_STALL: return 'D';
+    default: return 0;
+    }
+}
+
+/* Animation speed: frames per cycle and frame time. Warnings pulse for a few seconds and then
+   hold still; serious and critical ones pulse for as long as they last. */
+#define ANIM_FRAMES 6
+static uint64_t frame_usec(int level) { return level >= 3 ? 200000 : 330000; }
+static int anim_running(void)
+{
+    return animate && cur.level > 0 && (cur.level >= 2 || mono_now() - cur.onset < 8.0);
+}
+
+static double pulse_now(void)
+{
+    if (!anim_running()) return 0;
+    return (1 - cos(2 * M_PI * frame / ANIM_FRAMES)) / 2;
+}
+
+static int anim_tick(sd_event_source *s, uint64_t usec, void *u)
+{
+    (void)usec; (void)u;
+    if (!anim_running()) {
+        frame = 0;
+        sd_event_source_set_enabled(s, SD_EVENT_OFF);
+        sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewIcon", "");   /* settle on the still icon */
+        return 0;
+    }
+    frame = (frame + 1) % ANIM_FRAMES;
+    sd_event_source_set_time_relative(s, frame_usec(cur.level));
+    sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
+    sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewIcon", "");
+    if (cur.level >= 3) sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewAttentionIcon", "");
+    return 0;
+}
+
+static void anim_update(void)
+{
+    if (!anim_running()) {
+        if (anim_src) sd_event_source_set_enabled(anim_src, SD_EVENT_OFF);
+        frame = 0;
+        return;
+    }
+    if (!anim_src) {
+        /* 20 ms slack: the kernel may batch the wakeup with others */
+        sd_event_add_time_relative(ev, &anim_src, CLOCK_MONOTONIC, frame_usec(cur.level), 20000, anim_tick, NULL);
+        return;
+    }
+    int on = SD_EVENT_OFF;
+    sd_event_source_get_enabled(anim_src, &on);
+    if (on == SD_EVENT_OFF) {
+        sd_event_source_set_time_relative(anim_src, frame_usec(cur.level));
+        sd_event_source_set_enabled(anim_src, SD_EVENT_ONESHOT);
+    }
+}
+
+static void emit_tip(void)
+{
+    sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewToolTip", "");
+}
+
+/* New alert list: kinds[], levels[] and texts[] of n alerts, worst first */
+static void apply_alerts(int n, const int *kinds, const int *levels, char texts[][96])
+{
+    int level = 0;
+    char badge = 0, tip[sizeof cur.tip] = "", status[sizeof cur.status] = "No freeze risk";
+    size_t used = 0;
+    for (int i = 0; i < n; i++) {
+        char b = badge_of(kinds[i]);
+        if (!b || levels[i] <= 0) continue;
+        if (levels[i] > level) {
+            level = levels[i];
+            badge = b;
+            snprintf(status, sizeof status, "%s %.88s", level >= 3 ? "Critical:" : level == 2 ? "High:" : "Warning:", texts[i]);
+        }
+        if (used + 4 < sizeof tip) {
+            int w = snprintf(tip + used, sizeof tip - used, "%s%s", used ? "\n" : "", texts[i]);
+            if (w > 0) used += (size_t)w < sizeof tip - used ? (size_t)w : sizeof tip - used - 1;
+        }
+    }
+    if (used >= sizeof tip) used = sizeof tip - 1;
+    int changed = level != cur.level || badge != cur.badge;
+    int old_level = cur.level;
+    if (changed) {
+        cur.level = level;
+        cur.badge = badge;
+        cur.onset = mono_now();
+        frame = 0;
+        sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewIcon", "");
+        if ((old_level >= 3) != (level >= 3)) {
+            sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewStatus", "s", level >= 3 ? "NeedsAttention" : "Active");
+            sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewAttentionIcon", "");
+        }
+    }
+    snprintf(cur.status, sizeof cur.status, "%s", status);
+    if (strcmp(tip, cur.tip)) {
+        memcpy(cur.tip, tip, sizeof tip);
+        emit_tip();
+    }
+    if (changed) {
+        snprintf(menu_status_sent, sizeof menu_status_sent, "%s", cur.status);
+        emit_menu();
+    }
+    anim_update();
+}
+
+static void apply_telemetry(void)
+{
+    static int kinds[MAX_ALERTS], levels[MAX_ALERTS];
+    static char texts[MAX_ALERTS][96];
+    int n = tm.nalerts < MAX_ALERTS ? tm.nalerts : MAX_ALERTS;
+    for (int i = 0; i < n; i++) {
+        kinds[i] = tm.alerts[i].kind;
+        levels[i] = tm.alerts[i].nv;
+        memcpy(texts[i], tm.alerts[i].text, 96);
+    }
+    apply_alerts(n, kinds, levels, texts);
+}
+
+/* The open window rewrites its alert file every 3 s or on a change. A file younger than
+   7 s means the window reads for us; older (window closed or crashed) means read ourselves. */
+static int read_window_alerts(void)
+{
+    static struct timespec seen;
+    static ino_t seen_ino;
+    struct stat st;
+    if (stat(alerts_file, &st) != 0) { seen = (struct timespec){0}; seen_ino = 0; return 0; }
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec - st.st_mtim.tv_sec > 7 || monitor_running_pid() <= 0) {
+        seen = (struct timespec){0}; seen_ino = 0;
+        return 0;
+    }
+    if (st.st_ino == seen_ino && st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec) return 1;
+    seen = st.st_mtim;
+    seen_ino = st.st_ino;
+    FILE *f = fopen(alerts_file, "re");
+    if (!f) return 0;
+    static int kinds[MAX_ALERTS], levels[MAX_ALERTS];
+    static char texts[MAX_ALERTS][96];
+    char line[160];
+    int n = 0;
+    if (fgets(line, sizeof line, f))
+        while (n < MAX_ALERTS && fgets(line, sizeof line, f)) {
+            int k, l, off = 0;
+            if (sscanf(line, "%d %d %n", &k, &l, &off) < 2 || off <= 0) continue;
+            line[strcspn(line, "\n")] = 0;
+            kinds[n] = k;
+            levels[n] = l;
+            snprintf(texts[n], 96, "%.95s", line + off);
+            n++;
+        }
+    fclose(f);
+    apply_alerts(n, kinds, levels, texts);
+    return 1;
+}
+
+static int probe_ready(sd_event_source *s, int fd, uint32_t revents, void *u)
+{
+    (void)s; (void)revents; (void)u;
+    sd_event_source_disable_unref(probe_src);
+    probe_src = NULL;
+    probe_fd = -1;
+    next_probe = mono_now() + watch_nvml_probe_finish(fd);
+    return 0;
+}
+
+static int tick(sd_event_source *s, uint64_t usec, void *u)
+{
+    (void)usec; (void)u;
+    sd_event_source_set_time_relative(s, WATCH_PERIOD_S * 1000000ULL);
+    sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
+    double now = mono_now();
+    if (read_window_alerts()) {
+        cur.from_window = used_window = 1;
+        return 0;
+    }
+    if (used_window) { watch_reset(); used_window = 0; }   /* our deltas are stale */
+    cur.from_window = 0;
+    watch_sample(&tm, now);
+    apply_telemetry();
+    if (watch_has_nvidia() && !eco_mode_on()) {
+        if (probe_fd >= 0 && now - probe_started > 10) {
+            sd_event_source_disable_unref(probe_src);   /* driver call hung: kill, try later */
+            probe_src = NULL;
+            watch_nvml_probe_finish(probe_fd);
+            probe_fd = -1;
+            next_probe = now + NVML_SLOW_S;
+        } else if (probe_fd < 0 && now >= next_probe) {
+            probe_fd = watch_nvml_probe_start();
+            probe_started = now;
+            if (probe_fd >= 0 && sd_event_add_io(ev, &probe_src, probe_fd, EPOLLIN, probe_ready, NULL) < 0) {
+                watch_nvml_probe_finish(probe_fd);
+                probe_fd = -1;
+            }
+            if (probe_fd < 0) next_probe = now + NVML_SLOW_S;
+        }
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ autostart */
@@ -259,13 +603,23 @@ static int clicked(sd_event_source *s, void *u)
 {
     int id = (int)(intptr_t)u;
     (void)s;
-    if (id == M_MONITOR)
-        open_or_toggle_monitor(1);
+    if (id == M_MONITOR || id == M_STATUS)
+        open_or_toggle_monitor(id == M_MONITOR);
     else if (id == M_SWITCH_OUT)
         switch_monitor_output();
     else if (id == M_ECO)
         set_eco_mode(!eco_mode_on());
-    else if (id == M_AUTOSTART)
+    else if (id == M_KEEP || id == M_ANIM) {
+        if (id == M_KEEP) keep_in_tray = !keep_in_tray;
+        else animate = !animate;
+        save_tray_conf();
+        if (id == M_ANIM) {
+            cur.onset = mono_now();   /* turning it on shows the pulse again */
+            anim_update();
+            sd_bus_emit_signal(bus, SNI_PATH, SNI_IFACE, "NewIcon", "");
+        }
+        emit_menu();
+    } else if (id == M_AUTOSTART)
         set_autostart(!autostart_on());
     else if (id == M_QUIT)
         quit_app();
@@ -280,6 +634,22 @@ static void schedule_click(int id, const char *event)
 
 /* ------------------------------------------------------------------ StatusNotifierItem */
 
+static int append_icon(sd_bus_message *reply)
+{
+    double pulse = pulse_now();
+    int r = sd_bus_message_open_container(reply, 'a', "(iiay)");
+    for (int i = 0; r >= 0 && i < icon_count(); i++) {
+        int n = icon_size(i);
+        const unsigned char *px = icon_frame(i, cur.level, cur.badge, pulse);
+        if ((r = sd_bus_message_open_container(reply, 'r', "iiay")) < 0 ||
+            (r = sd_bus_message_append(reply, "ii", n, n)) < 0 ||
+            (r = sd_bus_message_append_array(reply, 'y', px, (size_t)n * n * 4)) < 0)
+            break;
+        r = sd_bus_message_close_container(reply);
+    }
+    return r < 0 ? r : sd_bus_message_close_container(reply);
+}
+
 static int sni_prop(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
                     void *u, sd_bus_error *err)
 {
@@ -287,31 +657,23 @@ static int sni_prop(sd_bus *b, const char *path, const char *iface, const char *
     if (!strcmp(prop, "Category")) return sd_bus_message_append(reply, "s", "SystemServices");
     if (!strcmp(prop, "Id")) return sd_bus_message_append(reply, "s", "pc-panel");
     if (!strcmp(prop, "Title")) return sd_bus_message_append(reply, "s", "PC Panel");
-    if (!strcmp(prop, "Status")) return sd_bus_message_append(reply, "s", "Active");
+    /* NeedsAttention also brings the icon out of the hidden part of the tray */
+    if (!strcmp(prop, "Status")) return sd_bus_message_append(reply, "s", cur.level >= 3 ? "NeedsAttention" : "Active");
     if (!strcmp(prop, "IconName") || !strcmp(prop, "AttentionIconName") || !strcmp(prop, "OverlayIconName"))
         return sd_bus_message_append(reply, "s", "");
     if (!strcmp(prop, "IconThemePath")) return sd_bus_message_append(reply, "s", icons_dir);
-    if (!strcmp(prop, "IconPixmap") || !strcmp(prop, "AttentionIconPixmap")) {
-        int r = sd_bus_message_open_container(reply, 'a', "(iiay)");
-        for (int i = 0; r >= 0 && i < ICON_SIZES; i++) {
-            int n = ICON_SIZE[i];
-            if ((r = sd_bus_message_open_container(reply, 'r', "iiay")) < 0 ||
-                (r = sd_bus_message_append(reply, "ii", n, n)) < 0 ||
-                (r = sd_bus_message_append_array(reply, 'y', ICON_PX[0][i], (size_t)n * n * 4)) < 0)
-                break;
-            r = sd_bus_message_close_container(reply);
-        }
-        return r < 0 ? r : sd_bus_message_close_container(reply);
-    }
+    if (!strcmp(prop, "IconPixmap") || !strcmp(prop, "AttentionIconPixmap")) return append_icon(reply);
     if (!strcmp(prop, "OverlayIconPixmap"))
         return sd_bus_message_append(reply, "a(iiay)", 0);
     if (!strcmp(prop, "ItemIsMenu")) return sd_bus_message_append(reply, "b", 0);
     if (!strcmp(prop, "Menu")) return sd_bus_message_append(reply, "o", MENU_PATH);
     if (!strcmp(prop, "WindowId")) return sd_bus_message_append(reply, "i", 0);
     if (!strcmp(prop, "ToolTip")) {
-        const char *body = monitor_open
-            ? (eco_mode_on() ? "Monitor open (Eco · ~7 MiB, 0 GPU)" : "Monitor open (Pure C 2D · 0 GPU)")
-            : "Monitor closed (0% CPU · 0.5 MiB) · click to open";
+        char body[sizeof cur.tip + 160];
+        const char *state = monitor_open ? (eco_mode_on() ? "Monitor open (Eco, no NVIDIA library)" : "Monitor open")
+                                         : "Watching CPU, RAM, disks and GPU · click to open";
+        if (cur.level > 0) snprintf(body, sizeof body, "%s\n%s", cur.tip, state);
+        else snprintf(body, sizeof body, "No freeze risk\n%s", state);
         return sd_bus_message_append(reply, "(sa(iiay)ss)", "", 0, "PC Panel", body);
     }
     return -ENOENT;
@@ -359,7 +721,71 @@ static const sd_bus_vtable sni_vtable[] = {
     SD_BUS_VTABLE_END
 };
 
+/* "pc-panel-tray --open" while the tray runs: open the window (never close it) */
+static int app_open(sd_bus_message *m, void *u, sd_bus_error *err)
+{
+    (void)u; (void)err;
+    open_or_toggle_monitor(0);
+    return sd_bus_reply_method_return(m, "");
+}
+
+static const sd_bus_vtable app_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Open", "", "", app_open, 0),
+    SD_BUS_VTABLE_END
+};
+
 /* ------------------------------------------------------------------ dbusmenu */
+
+typedef struct {
+    const char *label, *icon;
+    int toggle;     /* -1 = not a checkbox */
+    int enabled;
+    int separator;
+} Item;
+
+static Item item(int id)
+{
+    Item it = {NULL, NULL, -1, 1, 0};
+    switch (id) {
+    case M_STATUS:
+        it.label = cur.status[0] ? cur.status : "No freeze risk";
+        it.icon = cur.level >= 3 ? "dialog-error" : cur.level > 0 ? "dialog-warning" : "emblem-ok-symbolic";
+        break;
+    case M_MONITOR:
+        it.label = monitor_open ? "Close monitor" : "Open monitor";
+        it.icon = monitor_open ? "window-close" : "video-display";
+        break;
+    case M_SWITCH_OUT:
+        it.label = "Switch display (next screen)";
+        it.icon = "preferences-desktop-display";
+        break;
+    case M_ECO:
+        it.label = "Eco mode (no NVIDIA library)";
+        it.toggle = eco_mode_on();
+        break;
+    case M_KEEP:
+        it.label = "Keep in tray when the window closes";
+        it.toggle = keep_in_tray;
+        break;
+    case M_ANIM:
+        it.label = "Animate alerts";
+        it.toggle = animate;
+        break;
+    case M_AUTOSTART:
+        it.label = "Start with system";
+        it.toggle = autostart_on();
+        break;
+    case M_QUIT:
+        it.label = "Quit";
+        it.icon = "application-exit";
+        break;
+    case M_SEP0: case M_SEP1: case M_SEP2:
+        it.separator = 1;
+        break;
+    }
+    return it;
+}
 
 static int put_s(sd_bus_message *m, const char *k, const char *v)
 {
@@ -370,36 +796,17 @@ static int append_props(sd_bus_message *m, int id)
 {
     int r = sd_bus_message_open_container(m, 'a', "{sv}");
     if (r < 0) return r;
-    switch (id) {
-    case M_ROOT:
+    if (id == M_ROOT) {
         put_s(m, "children-display", "submenu");
-        break;
-    case M_MONITOR:
-        put_s(m, "label", monitor_open ? "Close monitor" : "Open monitor");
-        put_s(m, "icon-name", monitor_open ? "window-close" : "video-display");
-        break;
-    case M_SWITCH_OUT:
-        put_s(m, "label", "Switch display (next screen)");
-        put_s(m, "icon-name", "preferences-desktop-display");
-        break;
-    case M_ECO:
-        put_s(m, "label", "Eco mode (~7 MiB, no NVML)");
+        return sd_bus_message_close_container(m);
+    }
+    Item it = item(id);
+    if (it.separator) put_s(m, "type", "separator");
+    if (it.label) put_s(m, "label", it.label);
+    if (it.icon) put_s(m, "icon-name", it.icon);
+    if (it.toggle >= 0) {
         put_s(m, "toggle-type", "checkmark");
-        sd_bus_message_append(m, "{sv}", "toggle-state", "i", (int32_t)eco_mode_on());
-        break;
-    case M_SEP1:
-    case M_SEP2:
-        put_s(m, "type", "separator");
-        break;
-    case M_AUTOSTART:
-        put_s(m, "label", "Start with system");
-        put_s(m, "toggle-type", "checkmark");
-        sd_bus_message_append(m, "{sv}", "toggle-state", "i", (int32_t)autostart_on());
-        break;
-    case M_QUIT:
-        put_s(m, "label", "Quit");
-        put_s(m, "icon-name", "application-exit");
-        break;
+        sd_bus_message_append(m, "{sv}", "toggle-state", "i", (int32_t)it.toggle);
     }
     return sd_bus_message_close_container(m);
 }
@@ -411,7 +818,7 @@ static int append_node(sd_bus_message *m, int id, int with_children)
     append_props(m, id);
     sd_bus_message_open_container(m, 'a', "v");
     if (with_children)
-        for (int c = M_MONITOR; c < M_COUNT; c++) {
+        for (int c = M_ROOT + 1; c < M_COUNT; c++) {
             sd_bus_message_open_container(m, 'v', "(ia{sv}av)");
             append_node(m, c, 0);
             sd_bus_message_close_container(m);
@@ -437,6 +844,7 @@ static int menu_get_layout(sd_bus_message *m, void *u, sd_bus_error *err)
     if (parent < 0 || parent >= M_COUNT)
         return sd_bus_reply_method_errorf(m, "com.canonical.dbusmenu.Error", "no item %d", parent);
     refresh_state();
+    snprintf(menu_status_sent, sizeof menu_status_sent, "%s", cur.status);
     r = sd_bus_message_new_method_return(m, &reply);
     if (r < 0) return r;
     r = sd_bus_message_append(reply, "u", revision);
@@ -476,24 +884,14 @@ static int menu_get_property(sd_bus_message *m, void *u, sd_bus_error *err)
     const char *name;
     int r = sd_bus_message_read(m, "is", &id, &name);
     if (r < 0) return r;
-    if (!strcmp(name, "label") && id == M_MONITOR)
-        return sd_bus_reply_method_return(m, "v", "s", monitor_open ? "Close monitor" : "Open monitor");
-    if (!strcmp(name, "icon-name") && id == M_MONITOR)
-        return sd_bus_reply_method_return(m, "v", "s", monitor_open ? "window-close" : "video-display");
-    if (!strcmp(name, "label") && id == M_SWITCH_OUT)
-        return sd_bus_reply_method_return(m, "v", "s", "Switch display (next screen)");
-    if (!strcmp(name, "icon-name") && id == M_SWITCH_OUT)
-        return sd_bus_reply_method_return(m, "v", "s", "preferences-desktop-display");
-    if (!strcmp(name, "label") && id == M_ECO)
-        return sd_bus_reply_method_return(m, "v", "s", "Eco mode (~7 MiB, no NVML)");
-    if (!strcmp(name, "toggle-state") && id == M_ECO)
-        return sd_bus_reply_method_return(m, "v", "i", (int32_t)eco_mode_on());
-    if (!strcmp(name, "label") && id == M_AUTOSTART)
-        return sd_bus_reply_method_return(m, "v", "s", "Start with system");
-    if (!strcmp(name, "toggle-state") && id == M_AUTOSTART)
-        return sd_bus_reply_method_return(m, "v", "i", (int32_t)autostart_on());
-    if (!strcmp(name, "label") && id == M_QUIT)
-        return sd_bus_reply_method_return(m, "v", "s", "Quit");
+    if (id > M_ROOT && id < M_COUNT) {
+        Item it = item(id);
+        if (!strcmp(name, "label") && it.label) return sd_bus_reply_method_return(m, "v", "s", it.label);
+        if (!strcmp(name, "icon-name") && it.icon) return sd_bus_reply_method_return(m, "v", "s", it.icon);
+        if (!strcmp(name, "toggle-state") && it.toggle >= 0)
+            return sd_bus_reply_method_return(m, "v", "i", (int32_t)it.toggle);
+        if (!strcmp(name, "type") && it.separator) return sd_bus_reply_method_return(m, "v", "s", "separator");
+    }
     return sd_bus_reply_method_errorf(m, "com.canonical.dbusmenu.Error", "no property %s", name);
 }
 
@@ -525,16 +923,28 @@ static int menu_event_group(sd_bus_message *m, void *u, sd_bus_error *err)
     return sd_bus_reply_method_return(m, "ai", 0);
 }
 
+/* The status line carries live numbers; it is sent again only when the menu opens */
+static int menu_stale(void)
+{
+    int r = refresh_state();
+    if (strcmp(menu_status_sent, cur.status)) {
+        snprintf(menu_status_sent, sizeof menu_status_sent, "%s", cur.status);
+        emit_menu();
+        r = 1;
+    }
+    return r;
+}
+
 static int menu_about_to_show(sd_bus_message *m, void *u, sd_bus_error *err)
 {
     (void)u; (void)err;
-    return sd_bus_reply_method_return(m, "b", refresh_state());
+    return sd_bus_reply_method_return(m, "b", menu_stale());
 }
 
 static int menu_about_to_show_group(sd_bus_message *m, void *u, sd_bus_error *err)
 {
     (void)u; (void)err;
-    if (refresh_state())
+    if (menu_stale())
         return sd_bus_reply_method_return(m, "aiai", 1, (int32_t)0, 0);
     return sd_bus_reply_method_return(m, "aiai", 0, 0);
 }
@@ -661,20 +1071,24 @@ static void setup_paths(void)
     else snprintf(base, sizeof base, "%s/.config", home ? home : "/tmp");
     snprintf(cfg_dir, sizeof cfg_dir, "%s/pc-panel", base);
     snprintf(conf_file, sizeof conf_file, "%s/monitor.conf", cfg_dir);
+    snprintf(tray_conf, sizeof tray_conf, "%s/tray.conf", cfg_dir);
     snprintf(autostart_file, sizeof autostart_file, "%s/autostart/pc-panel.desktop", base);
     const char *run = getenv("XDG_RUNTIME_DIR");
     snprintf(monitor_pid_file, sizeof monitor_pid_file, "%s/pc-panel/monitor.pid",
              (run && *run == '/') ? run : "/tmp");
+    snprintf(alerts_file, sizeof alerts_file, "%s/pc-panel/alerts", (run && *run == '/') ? run : "/tmp");
 }
 
 int main(int argc, char **argv)
 {
+    int want_open = 0;
     if (argc > 1 && !strcmp(argv[1], "--version")) {
         puts("pc-panel-tray " VERSION);
         return 0;
     }
-    if (argc > 1) {
-        fprintf(stderr, "usage: pc-panel-tray [--version]\n");
+    if (argc > 1 && !strcmp(argv[1], "--open")) want_open = 1;
+    else if (argc > 1) {
+        fprintf(stderr, "usage: pc-panel-tray [--open | --version]\n");
         return 2;
     }
     setup_paths();
@@ -688,23 +1102,33 @@ int main(int argc, char **argv)
         fprintf(stderr, "pc-panel-tray: no D-Bus session bus\n");
         return 1;
     }
+    int reexec = getenv("PC_PANEL_TRAY_REEXEC") != NULL;
     int r = sd_bus_request_name(bus, APP_ID, 0);
-    for (int i = 0; r == -EEXIST && getenv("PC_PANEL_TRAY_REEXEC") && i < 20; i++) {
+    for (int i = 0; r == -EEXIST && reexec && i < 20; i++) {
         nanosleep(&(struct timespec){0, 200000000}, NULL);
         r = sd_bus_request_name(bus, APP_ID, 0);
     }
     unsetenv("PC_PANEL_TRAY_REEXEC");
     if (r == -EEXIST) {
-        /* already running: open or toggle the native C monitor */
-        sd_bus_call_method(bus, APP_ID, SNI_PATH, SNI_IFACE, "Activate", NULL, NULL, "ii", (int32_t)0, (int32_t)0);
+        /* already running: --open (app menu) opens the window, a bare second start toggles it */
+        if (want_open)
+            sd_bus_call_method(bus, APP_ID, APP_PATH, APP_ID, "Open", NULL, NULL, "");
+        else
+            sd_bus_call_method(bus, APP_ID, SNI_PATH, SNI_IFACE, "Activate", NULL, NULL, "ii", (int32_t)0, (int32_t)0);
         sd_bus_flush_close_unref(bus);
         sd_event_unref(ev);
         return 0;
     }
 
-    monitor_open = monitor_running_pid() > 0;
+    load_tray_conf();
+    watch_init();
+    snprintf(cur.status, sizeof cur.status, "No freeze risk");
+    tm.cpu_temp = tm.gpu_temp = NAN;
+    pid_t running = monitor_running_pid();
+    monitor_open = running > 0;
     sd_bus_add_object_vtable(bus, NULL, SNI_PATH, SNI_IFACE, sni_vtable, NULL);
     sd_bus_add_object_vtable(bus, NULL, MENU_PATH, MENU_IFACE, menu_vtable, NULL);
+    sd_bus_add_object_vtable(bus, NULL, APP_PATH, APP_ID, app_vtable, NULL);
     sd_bus_add_match(bus, NULL, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
                      "member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'", watcher_changed, NULL);
     sd_bus_attach_event(bus, ev, SD_EVENT_PRIORITY_NORMAL);
@@ -713,9 +1137,16 @@ int main(int argc, char **argv)
     sd_event_add_signal(ev, NULL, SIGHUP, on_signal, NULL);
     register_item();
     watch_self();
+    if (running > 0) watch_monitor(running);
+    /* Started from the app menu, or at login with "Keep in tray" off: show the window */
+    else if (want_open || (!keep_in_tray && !reexec)) spawn_monitor();
+
+    /* One reading every 2 s; 200 ms slack lets the kernel batch the wakeup with others */
+    sd_event_add_time_relative(ev, &tick_src, CLOCK_MONOTONIC, 300000, 200000, tick, NULL);
 
     sd_event_loop(ev);
 
+    if (probe_fd >= 0) watch_nvml_probe_finish(probe_fd);
     sd_bus_flush_close_unref(bus);
     sd_event_unref(ev);
     return 0;
