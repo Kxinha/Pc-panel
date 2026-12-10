@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -302,6 +303,12 @@ static struct {
     char amd_pwr_path[256];
     char amd_vram_used[256];
     char amd_vram_tot[256];
+
+    /* Intel integrated graphics (i915 or xe): busy share from the idle (RC6) time */
+    char intel_idle_path[256];
+    char intel_freq_path[256];
+    long long intel_prev_idle_ms;
+    double intel_prev_t;
 
     /* Discovered sensors & disks */
     TempSrc temps[MAX_TEMPS];
@@ -705,6 +712,55 @@ static void discover_network(Telemetry *tm) {
     }
 }
 
+/* "Kaby Lake-R GT2 [UHD Graphics 620]" in pci.ids becomes "Intel UHD Graphics 620" */
+static void intel_gpu_name(int card, char *out, size_t n) {
+    char p[96], dev[16];
+    snprintf(out, n, "Intel Graphics");
+    snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/device", card);
+    if (!read_file_str(p, dev, sizeof(dev)) || strncmp(dev, "0x", 2)) return;
+    const char *ids[] = {"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids", NULL};
+    FILE *f = NULL;
+    for (int i = 0; ids[i] && !f; i++) f = fopen(ids[i], "r");
+    if (!f) return;
+    char line[256];
+    bool in_intel = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] != '\t' && line[0] != '#') {
+            if (in_intel) break;
+            in_intel = !strncmp(line, "8086  ", 6);
+            continue;
+        }
+        if (!in_intel || line[0] != '\t' || line[1] == '\t' || strncasecmp(line + 1, dev + 2, 4) || line[5] != ' ') continue;
+        char *name = line + 7;
+        name[strcspn(name, "\n")] = 0;
+        char *lb = strchr(name, '['), *rb = lb ? strchr(lb, ']') : NULL;
+        if (lb && rb) { *rb = 0; name = lb + 1; }
+        snprintf(out, n, "Intel %.50s", name);
+        break;
+    }
+    fclose(f);
+}
+
+static void discover_intel_gpu(Telemetry *tm, int card) {
+    char p[256];
+    static const char *const IDLE[] = {"gt/gt0/rc6_residency_ms", "power/rc6_residency_ms",
+                                       "device/tile0/gt0/gtidle/idle_residency_ms", NULL};
+    static const char *const FREQ[] = {"gt_act_freq_mhz", "gt/gt0/rps_act_freq_mhz",
+                                       "device/tile0/gt0/freq0/act_freq", NULL};
+    for (int i = 0; IDLE[i]; i++) {
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/%s", card, IDLE[i]);
+        if (access(p, R_OK) == 0) { snprintf(g_st.intel_idle_path, sizeof(g_st.intel_idle_path), "%s", p); break; }
+    }
+    for (int i = 0; FREQ[i]; i++) {
+        snprintf(p, sizeof(p), "/sys/class/drm/card%d/%s", card, FREQ[i]);
+        if (access(p, R_OK) == 0) { snprintf(g_st.intel_freq_path, sizeof(g_st.intel_freq_path), "%s", p); break; }
+    }
+    if (!g_st.intel_idle_path[0] && !g_st.intel_freq_path[0]) return;
+    intel_gpu_name(card, tm->gpu_name, sizeof(tm->gpu_name));
+    tm->gpu_shared = true;
+    g_st.intel_prev_idle_ms = -1;
+}
+
 static void discover_amd_gpu_fallback(Telemetry *tm) {
     if (g_nv.ok) return;
     for (int card = 0; card < 8; card++) {
@@ -733,6 +789,11 @@ static void discover_amd_gpu_fallback(Telemetry *tm) {
                 closedir(d);
             }
             break;
+        }
+        /* i915 and xe have no gpu_busy_percent */
+        if (!strcmp(v, "0x8086") && !g_st.intel_idle_path[0] && !g_st.intel_freq_path[0]) {
+            discover_intel_gpu(tm, card);
+            if (g_st.intel_idle_path[0] || g_st.intel_freq_path[0]) break;
         }
     }
 }
@@ -1118,6 +1179,19 @@ static void sample_gpu(Telemetry *tm, double now) {
         if (g_st.amd_pwr_path[0] && read_hot_ll(g_st.amd_pwr_path, &v)) tm->gpu_w = v / 1e6;
         if (read_hot_ll(g_st.amd_vram_used, &v)) tm->vram_mib = v / (1024.0 * 1024.0);
         if (read_hot_ll(g_st.amd_vram_tot, &v)) tm->vram_tot_mib = v / (1024.0 * 1024.0);
+    } else if (g_st.intel_idle_path[0] || g_st.intel_freq_path[0]) {
+        long long v = 0;
+        tm->gpu_ok = true;
+        if (g_st.intel_freq_path[0] && read_hot_ll(g_st.intel_freq_path, &v)) tm->gpu_mhz = (int)v;
+        if (g_st.intel_idle_path[0] && read_hot_ll(g_st.intel_idle_path, &v)) {
+            double dt = (now - g_st.intel_prev_t) * 1000.0;
+            if (g_st.intel_prev_idle_ms >= 0 && dt > 200.0) {
+                double busy = 100.0 - (double)(v - g_st.intel_prev_idle_ms) * 100.0 / dt;
+                tm->gpu_uso = busy < 0 ? 0 : busy > 100 ? 100 : busy;
+            }
+            g_st.intel_prev_idle_ms = v;
+            g_st.intel_prev_t = now;
+        }
     }
 }
 

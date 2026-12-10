@@ -93,7 +93,7 @@ The tray menu has **Open/Close monitor**, **Switch display**, **Eco mode** (no N
 the window, no NVIDIA probe in the tray), **Keep in tray when the window closes** (on by default;
 turn off to quit completely when closing the window), **Animate alerts** (pulses the icon with a
 `C`/`R`/`V`/`G`/`D` part badge on CPU, RAM, VRAM, GPU or disk freeze risks), **Start with system**,
-**Check for updates** (and the daily check) and **Quit**. Window choices are saved in `~/.config/pc-panel/monitor.conf` and tray choices in
+**Fans**, **Check for updates** (and the daily check) and **Quit**. Window choices are saved in `~/.config/pc-panel/monitor.conf` and tray choices in
 `~/.config/pc-panel/tray.conf`.
 
 With the window closed, the tray keeps watching CPU, RAM, memory/CPU/IO stalls (PSI), disks, GPU
@@ -146,18 +146,40 @@ How it stays light and keeps up:
 
 ## Not in this version
 
-The 0.8.0 web dashboard had features the native window does not have yet: fan control, configurable alert
+The 0.8.0 web dashboard had features the native window does not have yet: configurable alert
 thresholds and desktop notifications, the 24 h history, black box, game sessions, MangoHud FPS,
 SSD wear from SMART, and the energy cost per day. The FPS card and the SSD
 health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--gaming`).
+
+## Fan control
+
+Tray menu, **Fans**, **Enable fan control** (the admin password is asked once). Then each fan gets:
+
+| You want | Choice |
+|---|---|
+| What the BIOS or the driver does | Automatic |
+| A curve that follows the temperature | Quiet, Balanced or Cool curve |
+| One speed | Fixed 30, 50 or 70 % |
+| Full speed | Maximum |
+
+It reaches motherboard fans (Nuvoton, ITE and others), NVIDIA and AMD cards, and the notebook fans
+Linux drivers open up (Dell, ThinkPad, ASUS, HP and others). Many notebooks keep the fan locked in
+firmware; the menu then says no fan can be changed. A ThinkPad needs `thinkpad_acpi fan_control=1`.
+
+Your own curve goes in `/var/lib/pc-panel/fans.conf`, degrees and percent, for example
+`nct6799/pwm2=curve:40-30,60-50,80-100`. Above 90 °C (85 °C on a card) a curve gives 100 %.
+Fans go back to their own control when the service stops, and **Turn fan control off** removes it.
 
 ## Requirements
 
 - Linux with a Wayland compositor (KDE Plasma, GNOME, Sway and others).
 - `wayland`, `libxkbcommon` and `freetype2`; the tray icon needs `libsystemd` and a tray that speaks
   StatusNotifierItem (KDE Plasma, XFCE, LXQt, Cinnamon, GNOME with the AppIndicator extension).
-- Graphics card readings: NVIDIA with the proprietary driver. Other cards show processor side
-  readings only.
+- Graphics card readings: NVIDIA with the proprietary driver, AMD, and Intel integrated graphics
+  (usage and clock; they share the system RAM).
+- Any Liberation, DejaVu or Adwaita font, or whatever fontconfig calls sans-serif and monospace.
+- The window needs Wayland. In an X11 session the tray icon works and says so when clicked.
+- Fan control (optional): systemd, polkit, and a fan the kernel lets root change.
 - Built for x86_64. Elsewhere the quick installer compiles it when a C compiler and the headers exist.
 - Developed and tested on one Arch Linux machine with KDE Plasma 6. Reports are welcome.
 
@@ -165,6 +187,7 @@ health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--ga
 
 ```
 monitor/                     the monitor window (C: Wayland, data, alerts, 2D renderer, layout)
+fand/                        the optional fan control service (C, runs as root)
 tray/                        the tray icon (C, sd-bus, lightweight watchdog, animated icon)
 tests/                       alert rules, tray icon frames, partial redraw and isolated tray tests
 install.sh                   quick installer

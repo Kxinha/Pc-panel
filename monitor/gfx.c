@@ -10,6 +10,8 @@
 #include <sys/mman.h>
 #include <string.h>
 #include <unistd.h>
+#include <limits.h>
+#include <strings.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -639,6 +641,68 @@ static const char *find_font_file(const char *const *candidates) {
     return NULL;
 }
 
+/* Fonts not at a known path (Fedora keeps one folder per package, other distros move them
+   too): ask fontconfig, loaded only for this and unloaded right after. A family is taken only
+   when fontconfig really has it, so the look stays the same wherever Liberation or DejaVu
+   exist; the generic sans-serif or monospace is the last resort. */
+typedef struct { char path[PATH_MAX]; int index; } FontFile;
+
+static bool fc_lookup(const char *const *patterns, FontFile *out) {
+    void *dl = dlopen("libfontconfig.so.1", RTLD_LAZY);
+    if (!dl) return false;
+    void *(*init)(void) = (void *(*)(void))dlsym(dl, "FcInitLoadConfigAndFonts");
+    void *(*parse)(const unsigned char *) = (void *(*)(const unsigned char *))dlsym(dl, "FcNameParse");
+    int (*subst)(void *, void *, int) = (int (*)(void *, void *, int))dlsym(dl, "FcConfigSubstitute");
+    void (*defsub)(void *) = (void (*)(void *))dlsym(dl, "FcDefaultSubstitute");
+    void *(*match)(void *, void *, int *) = (void *(*)(void *, void *, int *))dlsym(dl, "FcFontMatch");
+    int (*gets)(const void *, const char *, int, unsigned char **) =
+        (int (*)(const void *, const char *, int, unsigned char **))dlsym(dl, "FcPatternGetString");
+    int (*geti)(const void *, const char *, int, int *) =
+        (int (*)(const void *, const char *, int, int *))dlsym(dl, "FcPatternGetInteger");
+    void (*pdestroy)(void *) = (void (*)(void *))dlsym(dl, "FcPatternDestroy");
+    void (*cdestroy)(void *) = (void (*)(void *))dlsym(dl, "FcConfigDestroy");
+    bool found = false;
+    void *cfg = (init && parse && subst && defsub && match && gets && geti && pdestroy && cdestroy) ? init() : NULL;
+    for (int i = 0; cfg && patterns[i] && !found; i++) {
+        void *pat = parse((const unsigned char *)patterns[i]);
+        if (!pat) continue;
+        subst(cfg, pat, 0);   /* FcMatchPattern */
+        defsub(pat);
+        int res = 0;
+        void *m = match(cfg, pat, &res);
+        unsigned char *file = NULL, *fam = NULL;
+        bool generic = strchr(patterns[i], ':') == patterns[i] || !strncmp(patterns[i], "sans-serif", 10) ||
+                       !strncmp(patterns[i], "monospace", 9);
+        if (m && gets(m, "file", 0, &file) == 0 && file && access((const char *)file, R_OK) == 0) {
+            /* the family asked for (pattern before ':') must be the one found */
+            char asked[64];
+            snprintf(asked, sizeof asked, "%s", patterns[i]);
+            char *c = strchr(asked, ':');
+            if (c) *c = 0;
+            bool same = generic;
+            for (int k = 0; !same && gets(m, "family", k, &fam) == 0 && fam; k++)
+                same = strcasecmp((const char *)fam, asked) == 0;
+            if (same) {
+                snprintf(out->path, sizeof out->path, "%s", (const char *)file);
+                out->index = 0;
+                if (geti(m, "index", 0, &out->index) != 0) out->index = 0;
+                found = true;
+            }
+        }
+        if (m) pdestroy(m);
+        pdestroy(pat);
+    }
+    if (cfg) cdestroy(cfg);
+    dlclose(dl);
+    return found;
+}
+
+static char g_font_error[512];
+
+const char *gfx_fonts_error(void) {
+    return g_font_error[0] ? g_font_error : NULL;
+}
+
 static int cmp_glyph(const void *a, const void *b) {
     uint32_t ca = ((const GlyphEntry *)a)->cp;
     uint32_t cb = ((const GlyphEntry *)b)->cp;
@@ -669,7 +733,10 @@ void gfx_fonts_init(void) {
 
     void *dl = dlopen("libfreetype.so.6", RTLD_LAZY);
     if (!dl) dl = dlopen("libfreetype.so", RTLD_LAZY);
-    if (!dl) return;
+    if (!dl) {
+        snprintf(g_font_error, sizeof g_font_error, "libfreetype.so.6 not found, install freetype");
+        return;
+    }
 
     fn_FT_Init_FreeType p_init = (fn_FT_Init_FreeType)dlsym(dl, "FT_Init_FreeType");
     fn_FT_Done_FreeType p_done = (fn_FT_Done_FreeType)dlsym(dl, "FT_Done_FreeType");
@@ -718,19 +785,32 @@ void gfx_fonts_init(void) {
         NULL
     };
 
-    const char *paths[4] = {
-        find_font_file(SANS_REG),
-        find_font_file(SANS_BOLD),
-        find_font_file(MONO_REG),
-        find_font_file(MONO_BOLD)
+    static const char *const FC_PATTERNS[4][5] = {
+        {"Liberation Sans:regular", "DejaVu Sans:regular", "Adwaita Sans:regular", "sans-serif:regular", NULL},
+        {"Liberation Sans:bold", "DejaVu Sans:bold", "Adwaita Sans:bold", "sans-serif:bold", NULL},
+        {"Liberation Mono:regular", "DejaVu Sans Mono:regular", "Adwaita Mono:regular", "monospace:regular", NULL},
+        {"Liberation Mono:bold", "DejaVu Sans Mono:bold", "Adwaita Mono:bold", "monospace:bold", NULL}
     };
+    const char *const *LISTS[4] = {SANS_REG, SANS_BOLD, MONO_REG, MONO_BOLD};
     FT_Face faces[4] = {NULL, NULL, NULL, NULL};
     for (int i = 0; i < 4; i++) {
-        if (paths[i]) p_face(ft, paths[i], 0, &faces[i]);
+        const char *known = find_font_file(LISTS[i]);
+        if (known) p_face(ft, known, 0, &faces[i]);
+        if (faces[i]) continue;
+        FontFile ff;
+        if (fc_lookup(FC_PATTERNS[i], &ff)) p_face(ft, ff.path, ff.index, &faces[i]);
     }
     /* Fallbacks if any face missing */
     for (int i = 0; i < 4; i++) {
-        if (!faces[i]) faces[i] = faces[0] ? faces[0] : faces[1] ? faces[1] : faces[2];
+        if (!faces[i]) faces[i] = faces[0] ? faces[0] : faces[1] ? faces[1] : faces[2] ? faces[2] : faces[3];
+    }
+    if (!faces[0]) {
+        snprintf(g_font_error, sizeof g_font_error,
+                 "no usable font found (tried Liberation Sans, DejaVu Sans, Adwaita Sans at the usual "
+                 "paths and through fontconfig); install liberation-fonts or dejavu-sans-fonts");
+        p_done(ft);
+        dlclose(dl);
+        return;
     }
 
     static const struct { int face_idx; int px; bool nums_only; } SPECS[F_COUNT] = {

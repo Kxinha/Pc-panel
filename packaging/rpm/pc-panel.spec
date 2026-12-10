@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.14.0
+Version:        0.15.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -18,6 +18,8 @@ Requires:       libwayland-client
 Requires:       freetype
 Requires:       curl
 Requires:       libxkbcommon
+Recommends:     polkit
+Recommends:     fontconfig
 
 %description
 PC Panel is a 100% pure C standalone 2D Wayland hardware monitor (wl_shm
@@ -39,10 +41,18 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_bindir}/pc-panel-tray
 %{_bindir}/pc-panel-monitor
 %{_bindir}/pc-panel-update
+%{_prefix}/lib/pc-panel/pc-panel-fand
 %{_datadir}/applications/pc-panel.desktop
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Thu Dec 10 2026 PC Panel contributors - 0.15.0-1
+- Fan control again: board, notebook and NVIDIA fans from the tray menu (automatic, three
+  curves, fixed, maximum), run by a small root service that gives every fan back when stopped
+- Fonts found through fontconfig (Fedora showed no text), a clear message when none exists
+- A notification when the window cannot open (X11 session, missing font) instead of nothing
+- Intel integrated graphics: usage and clock
+
 * Thu Dec 10 2026 PC Panel contributors - 0.14.0-1
 - Check for updates in the tray menu downloads, checks and installs the new release
 
