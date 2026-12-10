@@ -58,7 +58,7 @@ jobs:
           name: base
       - name: Build and install the pacman package
         run: |
-          pacman -Syu --noconfirm --needed base-devel systemd wayland freetype2 libxkbcommon pkgconf
+          pacman -Syu --noconfirm --needed base-devel systemd wayland freetype2 libxkbcommon pkgconf ttf-liberation
           useradd -m builder
           V="$(ls pc-panel-*.tar.gz | grep -v x86_64 | sed 's/pc-panel-\(.*\)\.tar\.gz/\1/')"
           mkdir /home/builder/pkg

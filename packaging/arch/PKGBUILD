@@ -6,7 +6,7 @@ pkgdesc="100% pure C 2D Wayland hardware monitor (0 GPU, 0 Python, 0 browser, 0 
 arch=('x86_64' 'aarch64')
 url="https://github.com/Kxinha/ServerStats"
 license=('MIT')
-depends=('systemd-libs' 'glibc' 'wayland' 'libxkbcommon' 'freetype2' 'curl')
+depends=('systemd-libs' 'glibc' 'wayland' 'libxkbcommon' 'freetype2' 'ttf-font' 'curl')
 makedepends=('pkgconf')
 optdepends=('nvidia-utils: NVIDIA graphics card readings and fan control via NVML'
             'polkit: enabling fan control from the tray menu (pkexec)'
