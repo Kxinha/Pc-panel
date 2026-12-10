@@ -1,9 +1,9 @@
 #!/bin/sh
 # PC Panel installer (100% Pure C, ZERO Python, ZERO browser, ZERO GPU context).
-#   curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh | sh
 # Options:  --uninstall  remove everything this script installed
 set -eu
-REPO="Kxinha/Pc-panel"
+REPO="Kxinha/ServerStats"
 PREFIX="$HOME/.local"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
 OLD_UNIT="$CONF/systemd/user/pc-panel.service"
@@ -23,7 +23,7 @@ if [ "$ACTION" = uninstall ]; then
     pkill -x -u "$(id -u)" pc-panel-monito 2>/dev/null || true
     systemctl --user disable --now pc-panel.service 2>/dev/null || true
     rm -f "$PREFIX/bin/pc-panel" "$PREFIX/bin/pc-panel-tray" "$PREFIX/bin/pc-panel-monitor" \
-          "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
+          "$PREFIX/bin/pc-panel-update" "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
           "$PREFIX"/share/icons/hicolor/scalable/apps/pc-panel*.svg \
           "$PREFIX/share/pc-panel/page.html"
     systemctl --user daemon-reload 2>/dev/null || true
@@ -97,6 +97,7 @@ for i in "$SRC"/share/icons/hicolor/scalable/apps/pc-panel*.svg; do
     put 644 "$i" "$PREFIX/share/icons/hicolor/scalable/apps/${i##*/}"
 done
 put 755 "$MONITOR" "$PREFIX/bin/pc-panel-monitor"
+put 755 "$SRC/tray/pc-panel-update" "$PREFIX/bin/pc-panel-update"
 if [ -n "$TRAY" ]; then
     put 755 "$TRAY" "$PREFIX/bin/pc-panel-tray"
     mkdir -p "$PREFIX/share/applications"

@@ -1,10 +1,10 @@
 %global debug_package %{nil}
 Name:           pc-panel
-Version:        0.13.0
+Version:        0.14.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
-URL:            https://github.com/Kxinha/Pc-panel
+URL:            https://github.com/Kxinha/ServerStats
 Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  gcc
@@ -16,6 +16,7 @@ BuildRequires:  libxkbcommon-devel
 Requires:       systemd-libs
 Requires:       libwayland-client
 Requires:       freetype
+Requires:       curl
 Requires:       libxkbcommon
 
 %description
@@ -37,10 +38,14 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %doc README.md
 %{_bindir}/pc-panel-tray
 %{_bindir}/pc-panel-monitor
+%{_bindir}/pc-panel-update
 %{_datadir}/applications/pc-panel.desktop
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Thu Dec 10 2026 PC Panel contributors - 0.14.0-1
+- Check for updates in the tray menu downloads, checks and installs the new release
+
 * Wed Dec 09 2026 PC Panel contributors - 0.13.0-1
 - Tray icon freeze-risk watchdog and animated alerts (CPU, RAM, memory/CPU/IO stalls, disk
   saturation, GPU temperature and VRAM) with part badges (C, R, V, G, D) at ~0.54 MiB PSS

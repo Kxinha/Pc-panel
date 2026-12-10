@@ -1,3 +1,13 @@
+## 0.14.0: the tray menu updates PC Panel
+
+The tray menu has **Check for updates**. When a new version is out, **Update now** downloads it,
+checks its SHA256, installs it the way this copy was installed (pacman or dnf package with one
+password dialog, AppImage, or the copy in your home) and starts it again. It also looks once a day,
+which **Check for updates every day** turns off. Nothing stays in memory for it: the tray only runs
+a short shell script.
+
+Coming from 0.13.0 or older, install this one by hand one last time.
+
 ## 0.13.0: tray icon watchdog and animated freeze-risk alerts
 
 The tray icon now watches for everything that can freeze a Linux desktop even while the monitor
