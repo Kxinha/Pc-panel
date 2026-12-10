@@ -9,11 +9,11 @@ left, at 0 % CPU.
 
 | You want | Command |
 |---|---|
-| Install for your user, no root | `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh \| sh` |
-| Update a quick install | run the same command again |
-| Remove it | `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh \| sh -s -- --uninstall` |
+| Install for your user, no root | `curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh \| sh` |
+| Update | **Check for updates** in the tray menu downloads, checks and installs it |
+| Remove it | `curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh \| sh -s -- --uninstall` |
 
-Other ways, from the [releases page](https://github.com/Kxinha/Pc-panel/releases)
+Other ways, from the [releases page](https://github.com/Kxinha/ServerStats/releases)
 (also on [GitLab](https://gitlab.com/kxinha/pc-panel/-/releases)):
 
 | System | How |
@@ -92,8 +92,8 @@ while a disk is saturated).
 The tray menu has **Open/Close monitor**, **Switch display**, **Eco mode** (no NVIDIA library in
 the window, no NVIDIA probe in the tray), **Keep in tray when the window closes** (on by default;
 turn off to quit completely when closing the window), **Animate alerts** (pulses the icon with a
-`C`/`R`/`V`/`G`/`D` part badge on CPU, RAM, VRAM, GPU or disk freeze risks), **Start with system**
-and **Quit**. Window choices are saved in `~/.config/pc-panel/monitor.conf` and tray choices in
+`C`/`R`/`V`/`G`/`D` part badge on CPU, RAM, VRAM, GPU or disk freeze risks), **Start with system**,
+**Check for updates** (and the daily check) and **Quit**. Window choices are saved in `~/.config/pc-panel/monitor.conf` and tray choices in
 `~/.config/pc-panel/tray.conf`.
 
 With the window closed, the tray keeps watching CPU, RAM, memory/CPU/IO stalls (PSI), disks, GPU
@@ -148,7 +148,7 @@ How it stays light and keeps up:
 
 The 0.8.0 web dashboard had features the native window does not have yet: fan control, configurable alert
 thresholds and desktop notifications, the 24 h history, black box, game sessions, MangoHud FPS,
-SSD wear from SMART, the energy cost per day, and the self update button. The FPS card and the SSD
+SSD wear from SMART, and the energy cost per day. The FPS card and the SSD
 health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--gaming`).
 
 ## Requirements

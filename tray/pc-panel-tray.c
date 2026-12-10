@@ -13,6 +13,8 @@
  *   Keep in tray when closed     closing the window leaves the tray watching; off = closing quits
  *   Animate alerts               pulse the icon while an alert is on
  *   Start with system            starts this tray icon automatically on login
+ *   Check for updates            runs pc-panel-update: downloads, checks and installs the release
+ *   Check for updates every day  the same script looks on its own, quietly
  *   Quit                         closes the monitor (if open) and exits the tray icon
  *
  * MIT license.
@@ -56,8 +58,8 @@
 #define MENU_IFACE "com.canonical.dbusmenu"
 #define APP_PATH "/io/github/gabrielmf1998/PcPanel"
 
-enum { M_ROOT, M_STATUS, M_SEP0, M_MONITOR, M_SWITCH_OUT, M_ECO, M_SEP1, M_KEEP, M_ANIM, M_AUTOSTART, M_SEP2,
-       M_QUIT, M_COUNT };
+enum { M_ROOT, M_STATUS, M_SEP0, M_MONITOR, M_SWITCH_OUT, M_ECO, M_SEP1, M_KEEP, M_ANIM, M_AUTOSTART, M_DAILY,
+       M_SEP2, M_UPDATE, M_QUIT, M_COUNT };
 
 static sd_bus *bus;
 static sd_event *ev;
@@ -103,7 +105,7 @@ static pid_t monitor_running_pid(void)
 
 /* ------------------------------------------------------------------ tray settings */
 
-static int keep_in_tray = 1, animate = 1;
+static int keep_in_tray = 1, animate = 1, update_daily = 1;
 
 static void load_tray_conf(void)
 {
@@ -113,6 +115,7 @@ static void load_tray_conf(void)
     while (fgets(line, sizeof line, f)) {
         if (!strncmp(line, "keep_in_tray=", 13)) keep_in_tray = atoi(line + 13) != 0;
         else if (!strncmp(line, "animate=", 8)) animate = atoi(line + 8) != 0;
+        else if (!strncmp(line, "update_daily=", 13)) update_daily = atoi(line + 13) != 0;
     }
     fclose(f);
 }
@@ -124,7 +127,7 @@ static void save_tray_conf(void)
     snprintf(tmp, sizeof tmp, "%s.new", tray_conf);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "keep_in_tray=%d\nanimate=%d\n", keep_in_tray, animate);
+    fprintf(f, "keep_in_tray=%d\nanimate=%d\nupdate_daily=%d\n", keep_in_tray, animate, update_daily);
     if (fclose(f) == 0) rename(tmp, tray_conf);
     else unlink(tmp);
 }
@@ -581,6 +584,66 @@ static void set_autostart(int on)
     emit_menu();
 }
 
+/* ------------------------------------------------------------------ updates */
+
+/* pc-panel-update (a shell script next to this program) asks, downloads, checks the SHA256 and
+   installs. An installed binary that changes is noticed by watch_self(); an AppImage is not on the
+   watched path, so that one starts again here. Nothing of this runs or stays in memory otherwise. */
+static pid_t update_pid;
+
+static int update_ended(sd_event_source *s, int fd, uint32_t revents, void *u)
+{
+    (void)revents; (void)u;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    if (waitid((idtype_t)P_PIDFD, (id_t)fd, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0) return 0;
+    sd_event_source_disable_unref(s);
+    close(fd);
+    update_pid = 0;
+    const char *image = getenv("APPIMAGE"), *mount = getenv("APPDIR");
+    if (si.si_code != CLD_EXITED || si.si_status != 10 || !image || !mount ||
+        strncmp(self_path, mount, strlen(mount)) != 0)
+        return 0;
+    int open_again = monitor_running_pid() > 0;
+    close_monitor();
+    sd_bus_release_name(bus, APP_ID);
+    sd_bus_flush(bus);
+    setenv("PC_PANEL_TRAY_REEXEC", "1", 1);
+    reset_child();
+    execl(image, image, open_again ? NULL : "--tray", (char *)NULL);
+    sd_event_exit(ev, 1);
+    return 0;
+}
+
+static void run_update(int quiet)
+{
+    char script[PATH_MAX + 32];
+    snprintf(script, sizeof script, "%s/pc-panel-update", self_dir);
+    if (update_pid > 0 || access(script, X_OK) != 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        reset_child();
+        signal(SIGPIPE, SIG_DFL);
+        if (quiet) execl(script, script, "--auto", VERSION, self_path, (char *)NULL);
+        else execl(script, script, VERSION, self_path, (char *)NULL);
+        _exit(127);
+    }
+    if (p <= 0) return;
+    int fd = (int)syscall(SYS_pidfd_open, p, 0);
+    sd_event_source *src;
+    if (fd >= 0 && sd_event_add_io(ev, &src, fd, EPOLLIN, update_ended, NULL) >= 0) update_pid = p;
+    else if (fd >= 0) close(fd);
+}
+
+static int daily_check(sd_event_source *s, uint64_t usec, void *u)
+{
+    (void)usec; (void)u;
+    if (update_daily) run_update(1);
+    sd_event_source_set_time_relative(s, 6ull * 3600 * 1000000);   /* the script does it once a day */
+    sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ menu actions */
 
 static void quit_app(void)
@@ -621,6 +684,12 @@ static int clicked(sd_event_source *s, void *u)
         emit_menu();
     } else if (id == M_AUTOSTART)
         set_autostart(!autostart_on());
+    else if (id == M_DAILY) {
+        update_daily = !update_daily;
+        save_tray_conf();
+        emit_menu();
+    } else if (id == M_UPDATE)
+        run_update(0);
     else if (id == M_QUIT)
         quit_app();
     return 0;
@@ -775,6 +844,14 @@ static Item item(int id)
     case M_AUTOSTART:
         it.label = "Start with system";
         it.toggle = autostart_on();
+        break;
+    case M_DAILY:
+        it.label = "Check for updates every day";
+        it.toggle = update_daily;
+        break;
+    case M_UPDATE:
+        it.label = "Check for updates";
+        it.icon = "system-software-update";
         break;
     case M_QUIT:
         it.label = "Quit";
@@ -1009,6 +1086,8 @@ static int files_settled(sd_event_source *s, uint64_t usec, void *u)
 {
     (void)s; (void)usec; (void)u;
     if (!same_file(self_path, &st_self) && access(self_path, X_OK) == 0) {
+        /* the open window is the old version too */
+        if (monitor_running_pid() > 0) { close_monitor(); spawn_monitor(); }
         sd_bus_release_name(bus, APP_ID);
         sd_bus_flush(bus);
         setenv("PC_PANEL_TRAY_REEXEC", "1", 1);
@@ -1140,6 +1219,8 @@ int main(int argc, char **argv)
     if (running > 0) watch_monitor(running);
     /* Started from the app menu, or at login with "Keep in tray" off: show the window */
     else if (want_open || (!keep_in_tray && !reexec)) spawn_monitor();
+
+    sd_event_add_time_relative(ev, NULL, CLOCK_MONOTONIC, 60 * 1000000, 60 * 1000000, daily_check, NULL);
 
     /* One reading every 2 s; 200 ms slack lets the kernel batch the wakeup with others */
     sd_event_add_time_relative(ev, &tick_src, CLOCK_MONOTONIC, 300000, 200000, tick, NULL);

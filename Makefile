@@ -3,7 +3,7 @@ DESTDIR ?=
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
-VERSION := 0.13.0
+VERSION := 0.14.0
 ARCH := $(shell uname -m)
 
 MONITOR_SRCS := monitor/main.c monitor/data.c monitor/alerts.c monitor/gfx.c monitor/render.c \
@@ -28,6 +28,7 @@ bin/pc-panel-monitor: $(MONITOR_SRCS) monitor/data.h monitor/gfx.h monitor/rende
 
 install: bin/pc-panel-tray bin/pc-panel-monitor
 	install -Dm755 bin/pc-panel-tray $(DESTDIR)$(PREFIX)/bin/pc-panel-tray
+	install -Dm755 tray/pc-panel-update $(DESTDIR)$(PREFIX)/bin/pc-panel-update
 	install -Dm755 bin/pc-panel-monitor $(DESTDIR)$(PREFIX)/bin/pc-panel-monitor
 	install -d $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 	install -m644 share/icons/hicolor/scalable/apps/pc-panel*.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/
@@ -51,6 +52,7 @@ bundle: bin/pc-panel-tray bin/pc-panel-monitor
 # render of the wide and narrow layouts (no compositor needed)
 check: bin/pc-panel-monitor bin/pc-panel-tray
 	sh -n install.sh
+	sh -n tray/pc-panel-update
 	sh -n packaging/appimage/build.sh
 	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/alerts tests/alerts.c monitor/data.c monitor/alerts.c $(LDFLAGS) -lm -ldl -pthread
 	bin/alerts
