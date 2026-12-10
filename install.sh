@@ -22,8 +22,12 @@ if [ "$ACTION" = uninstall ]; then
     pkill -x -u "$(id -u)" pc-panel-tray 2>/dev/null || true
     pkill -x -u "$(id -u)" pc-panel-monito 2>/dev/null || true
     systemctl --user disable --now pc-panel.service 2>/dev/null || true
+    if [ -x /usr/local/sbin/pc-panel-fand ] && [ ! -e /usr/bin/pc-panel-tray ]; then
+        echo "Fan control is on; turning it off asks for the admin password."
+        pkexec /usr/local/sbin/pc-panel-fand --uninstall || echo "Fan control stays: run pkexec /usr/local/sbin/pc-panel-fand --uninstall" >&2
+    fi
     rm -f "$PREFIX/bin/pc-panel" "$PREFIX/bin/pc-panel-tray" "$PREFIX/bin/pc-panel-monitor" \
-          "$PREFIX/bin/pc-panel-update" "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
+          "$PREFIX/lib/pc-panel/pc-panel-fand" "$PREFIX/bin/pc-panel-update" "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
           "$PREFIX"/share/icons/hicolor/scalable/apps/pc-panel*.svg \
           "$PREFIX/share/pc-panel/page.html"
     systemctl --user daemon-reload 2>/dev/null || true
@@ -61,7 +65,7 @@ if [ -x "$SRC/bin/pc-panel-tray" ] && [ "$("$SRC/bin/pc-panel-tray" --version 2>
     TRAY="$SRC/bin/pc-panel-tray"
 elif command -v cc >/dev/null && [ -f /usr/include/systemd/sd-bus.h ]; then
     OUT_TRAY="$(mktemp)"
-    if cc -O3 -DVERSION="\"$V\"" -o "$OUT_TRAY" "$SRC/tray/pc-panel-tray.c" "$SRC/tray/watch.c" "$SRC/tray/icon.c" \
+    if cc -O3 -DVERSION="\"$V\"" -o "$OUT_TRAY" "$SRC/tray/pc-panel-tray.c" "$SRC/tray/watch.c" "$SRC/tray/icon.c" "$SRC/tray/fans.c" \
           "$SRC/monitor/alerts.c" -lsystemd -lm -ldl 2>/dev/null; then
         TRAY="$OUT_TRAY"
     fi
@@ -82,6 +86,16 @@ elif command -v cc >/dev/null && command -v pkg-config >/dev/null; then
         MONITOR="$OUT_MON"
     fi
 fi
+FAND=""
+OUT_FAND=""
+if [ -x "$SRC/bin/pc-panel-fand" ] && [ "$("$SRC/bin/pc-panel-fand" --version 2>/dev/null)" = "pc-panel-fand $V" ]; then
+    FAND="$SRC/bin/pc-panel-fand"
+elif command -v cc >/dev/null; then
+    OUT_FAND="$(mktemp)"
+    if cc -O2 -DVERSION="\"$V\"" -o "$OUT_FAND" "$SRC/fand/pc-panel-fand.c" -ldl 2>/dev/null; then
+        FAND="$OUT_FAND"
+    fi
+fi
 [ -n "$MONITOR" ] || { echo "Error: pc-panel-monitor requires wayland-client, libxkbcommon and freetype2 headers." >&2; rm -f "$OUT_TRAY" "$OUT_MON"; exit 1; }
 
 FRESH=no
@@ -98,6 +112,7 @@ for i in "$SRC"/share/icons/hicolor/scalable/apps/pc-panel*.svg; do
 done
 put 755 "$MONITOR" "$PREFIX/bin/pc-panel-monitor"
 put 755 "$SRC/tray/pc-panel-update" "$PREFIX/bin/pc-panel-update"
+[ -n "$FAND" ] && put 755 "$FAND" "$PREFIX/lib/pc-panel/pc-panel-fand"
 if [ -n "$TRAY" ]; then
     put 755 "$TRAY" "$PREFIX/bin/pc-panel-tray"
     mkdir -p "$PREFIX/share/applications"
@@ -108,6 +123,7 @@ if [ -n "$TRAY" ]; then
 fi
 [ -n "$OUT_TRAY" ] && rm -f "$OUT_TRAY"
 [ -n "$OUT_MON" ] && rm -f "$OUT_MON"
+[ -n "$OUT_FAND" ] && rm -f "$OUT_FAND"
 
 if [ "$FRESH" = yes ] && [ "$ACTION" = install ] && [ -n "$TRAY" ]; then
     mkdir -p "$(dirname "$AUTOSTART")"

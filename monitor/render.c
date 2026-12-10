@@ -899,13 +899,15 @@ static void draw_gpu_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     double half = (iw - 18) * 0.5;
     double vpct = tm->vram_tot_mib > 0 ? 100.0 * tm->vram_mib / tm->vram_tot_mib : 0;
     char vs[48], ps[48];
-    snprintf(vs, sizeof(vs), "VRAM  %.1f / %.1f GiB", tm->vram_mib / 1024.0, tm->vram_tot_mib / 1024.0);
+    if (tm->vram_tot_mib <= 0 && tm->gpu_shared) snprintf(vs, sizeof(vs), "VRAM  SHARED WITH RAM");
+    else snprintf(vs, sizeof(vs), "VRAM  %.1f / %.1f GiB", tm->vram_mib / 1024.0, tm->vram_tot_mib / 1024.0);
     text_r(g, F_MICRO_MONO, p->ink2, 0.95, ix, my, half, 0, vs);
     draw_bar(g, p, ix, my + 16, half, 6.0, vpct, nv_color(p, tm->nv_vram, p->vram), 0);
 
     double ppct = (tm->gpu_w_max > 0 && !isnan(tm->gpu_w)) ? 100.0 * tm->gpu_w / tm->gpu_w_max : 0;
     if (tm->pcie_gen > 0) snprintf(ps, sizeof(ps), "TDP %.0f%% · PCIe %d.0 x%d", ppct, tm->pcie_gen, tm->pcie_w);
-    else snprintf(ps, sizeof(ps), "POWER LIMIT  %.0f%%", ppct);
+    else if (tm->gpu_w_max > 0) snprintf(ps, sizeof(ps), "POWER LIMIT  %.0f%%", ppct);
+    else snprintf(ps, sizeof(ps), "POWER LIMIT  —");
     text_r(g, F_MICRO_MONO, p->ink2, 0.95, ix + half + 18, my, half, 0, ps);
     draw_bar(g, p, ix + half + 18, my + 16, half, 6.0, ppct, p->pot, 0);
 
@@ -1146,18 +1148,21 @@ static void draw_memory_ribbon(Gfx *g, const Palette *p, const Telemetry *tm,
     gfx_text(g, F_TITLE, p->ink, 1.0, vram_x + 10, ry + 2, 56, 0, "VRAM");
     char vmain[64], vdet[96];
     if (vtot > 0) snprintf(vmain, sizeof(vmain), "%.1f / %.1f GiB  (%.0f%%)", vused, vtot, vf * 100.0);
+    else if (tm->gpu_shared) snprintf(vmain, sizeof(vmain), "SHARED WITH RAM");
     else snprintf(vmain, sizeof(vmain), "ECO MODE (NVML OFF)");
     text_r(g, F_MONO_B, nv_color(p, tm->nv_vram, p->ink), 1.0, vram_x + 68, ry + 2, 220, 0, vmain);
     if (tm->nprog_vram > 0) {
         char tv[24]; fmt_mib(tm->prog_vram[0].val, tv, sizeof(tv));
         snprintf(vdet, sizeof(vdet), "TOP: %.18s %s", tm->prog_vram[0].name, tv);
     } else if (vtot > 0) snprintf(vdet, sizeof(vdet), "FREE %.1f GiB", fmax(0, vtot - vused));
+    else if (tm->gpu_shared) snprintf(vdet, sizeof(vdet), "INTEGRATED GRAPHICS");
     else snprintf(vdet, sizeof(vdet), "0 B NVML");
     if (vram_w - 280 >= 120) text_r(g, F_MICRO_MONO, p->muted, 0.95, vram_x + 280, ry + 4, vram_w - 280, 2, vdet);
 
     draw_bar(g, p, vram_x, by, vram_w, bh, vf * 100.0, nv_color(p, tm->nv_vram, p->vram), 85.0);
     char vsub[64];
     if (vtot > 0) snprintf(vsub, sizeof(vsub), "FREE %.1f GiB · ALERT TICK 85%%", fmax(0, vtot - vused));
+    else if (tm->gpu_shared) snprintf(vsub, sizeof(vsub), "THE GRAPHICS USE PART OF THE SYSTEM RAM");
     else snprintf(vsub, sizeof(vsub), "ULTRA-LOW RAM MODE · ZERO NVML/CUDA");
     text_r(g, F_MICRO_MONO, p->muted, 0.85, vram_x, ly + 1, vram_w, 0, vsub);
 }

@@ -1,3 +1,17 @@
+## 0.15.0: fan control is back, and Fedora shows text again
+
+- **Fan control, desktop and notebook.** The tray menu has **Fans**: automatic, three curves, fixed
+  speeds or maximum for each motherboard, notebook, AMD or NVIDIA fan. **Enable fan control** asks
+  for the admin password once. A small root service does the work and gives every fan back when it
+  stops. Notebooks whose firmware locks the fan cannot be controlled, and the menu says so.
+- **No text on Fedora fixed.** Fonts are now found through fontconfig. With no usable font the
+  window says so instead of drawing empty panels.
+- **A click that did nothing now explains itself.** When the window cannot open, for example in an
+  X11 session, a notification tells why.
+- **Intel integrated graphics** show name, usage and clock.
+
+Notebook fans were tested against simulated drivers only. Reports are welcome.
+
 ## 0.14.0: the tray menu updates PC Panel
 
 The tray menu has **Check for updates**. When a new version is out, **Update now** downloads it,

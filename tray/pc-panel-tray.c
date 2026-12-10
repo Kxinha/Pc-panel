@@ -10,6 +10,7 @@
  *   Open / Close monitor         launches or closes the native 2D C monitor
  *   Switch display               moves the monitor to the next screen
  *   Eco mode (no NVML)           no NVIDIA library in the window, no NVIDIA probe in the tray
+ *   Fans                         per fan: automatic, curves, fixed, maximum (tray/fans.c)
  *   Keep in tray when closed     closing the window leaves the tray watching; off = closing quits
  *   Animate alerts               pulse the icon while an alert is on
  *   Start with system            starts this tray icon automatically on login
@@ -38,6 +39,7 @@
 #include <unistd.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
+#include "fans.h"
 #include "icon.h"
 #include "watch.h"
 
@@ -65,7 +67,7 @@ static sd_bus *bus;
 static sd_event *ev;
 static char self_path[PATH_MAX], self_dir[PATH_MAX], monitor_path[PATH_MAX], icons_dir[PATH_MAX];
 static char cfg_dir[PATH_MAX], conf_file[PATH_MAX], autostart_file[PATH_MAX], monitor_pid_file[PATH_MAX];
-static char tray_conf[PATH_MAX], alerts_file[PATH_MAX];
+static char tray_conf[PATH_MAX], alerts_file[PATH_MAX], monitor_log[PATH_MAX];
 static int monitor_open;
 static uint32_t revision = 1;
 static struct stat st_self;
@@ -77,6 +79,8 @@ static void reset_child(void)
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
 }
+
+static void notify(const char *summary, const char *body, int critical);
 
 static void emit_menu(void)
 {
@@ -163,6 +167,24 @@ static int monitor_exited(sd_event_source *s, int fd, uint32_t revents, void *u)
     /* Reaps it when it is our child; otherwise (started before a re-exec, or by hand) ECHILD */
     int ours = waitid((idtype_t)P_PIDFD, (id_t)fd, &si, WEXITED | WNOHANG) == 0 && si.si_pid != 0;
     int by_user = !mon.expected && (!ours || (si.si_code == CLD_EXITED && si.si_status == 0));
+    /* it could not start or it crashed: say why instead of a click that does nothing */
+    if (ours && !mon.expected && !(si.si_code == CLD_EXITED && si.si_status == 0)) {
+        char msg[400] = "", line[400];
+        FILE *f = fopen(monitor_log, "r");
+        while (f && fgets(line, sizeof line, f))
+            if (line[0] != '\n') snprintf(msg, sizeof msg, "%s", line);
+        if (f) fclose(f);
+        msg[strcspn(msg, "\n")] = 0;
+        const char *body = !strncmp(msg, "pc-panel-monitor: ", 18) ? msg + 18 : msg;
+        char fallback[96];
+        if (!*body) {
+            if (si.si_code == CLD_EXITED) snprintf(fallback, sizeof fallback, "It stopped with code %d.", si.si_status);
+            else snprintf(fallback, sizeof fallback, "It was stopped by signal %d.", si.si_status);
+            body = fallback;
+        }
+        notify("PC Panel window could not run", body, 1);
+        by_user = 0;   /* the tray stays, so the user can read and act on it */
+    }
     unwatch_monitor();
     monitor_open = 0;
     emit_tip();
@@ -190,7 +212,11 @@ static void spawn_monitor(void)
         reset_child();
         setsid();
         int n = open("/dev/null", O_RDWR);
-        if (n >= 0) { dup2(n, 0); dup2(n, 1); dup2(n, 2); if (n > 2) close(n); }
+        if (n >= 0) { dup2(n, 0); dup2(n, 1); if (n > 2) close(n); }
+        /* its error messages, read back if it fails to start */
+        int lg = open(monitor_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (lg >= 0) { dup2(lg, 2); close(lg); }
+        else if ((n = open("/dev/null", O_WRONLY)) >= 0) { dup2(n, 2); if (n > 2) close(n); }
         execl(monitor_path, monitor_path, (char *)NULL);
         _exit(127);
     }
@@ -644,6 +670,106 @@ static int daily_check(sd_event_source *s, uint64_t usec, void *u)
     return 0;
 }
 
+/* ------------------------------------------------------------------ notifications */
+
+static void notify(const char *summary, const char *body, int critical)
+{
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(bus, &m, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                       "org.freedesktop.Notifications", "Notify") < 0)
+        return;
+    int r = sd_bus_message_append(m, "susss", "PC Panel", (uint32_t)0, critical ? "dialog-error" : "pc-panel",
+                                  summary, body);
+    if (r >= 0) r = sd_bus_message_append(m, "as", 0);
+    if (r >= 0) r = sd_bus_message_open_container(m, 'a', "{sv}");
+    if (r >= 0) r = sd_bus_message_append(m, "{sv}", "desktop-entry", "s", "pc-panel");
+    if (r >= 0) r = sd_bus_message_append(m, "{sv}", "urgency", "y", (uint8_t)(critical ? 2 : 1));
+    if (r >= 0) r = sd_bus_message_close_container(m);
+    if (r >= 0) r = sd_bus_message_append(m, "i", (int32_t)(critical ? 0 : 8000));
+    if (r >= 0) sd_bus_call_async(bus, NULL, m, NULL, NULL, 0);
+    sd_bus_message_unref(m);
+    fprintf(stderr, "pc-panel-tray: %s: %s\n", summary, body);
+}
+
+/* ------------------------------------------------------------------ fan control as root */
+
+/* pkexec asks for the password in its own window; the event loop keeps running meanwhile */
+static char admin_what[64];
+static char admin_log[PATH_MAX];
+
+static int admin_ended(sd_event_source *s, int fd, uint32_t revents, void *u)
+{
+    (void)revents; (void)u;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    if (waitid((idtype_t)P_PIDFD, (id_t)fd, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0) return 0;
+    sd_event_source_disable_unref(s);
+    close(fd);
+    int ok = si.si_code == CLD_EXITED && si.si_status == 0;
+    char msg[300] = "", line[300];
+    FILE *f = fopen(admin_log, "r");
+    while (f && fgets(line, sizeof line, f))
+        if (line[0] != '\n') snprintf(msg, sizeof msg, "%s", line);
+    if (f) fclose(f);
+    unlink(admin_log);
+    msg[strcspn(msg, "\n")] = 0;
+    fans_admin_done(ok);
+    /* 126 = the password dialog was closed, 127 = not authorised */
+    if (si.si_code == CLD_EXITED && (si.si_status == 126 || si.si_status == 127))
+        notify(admin_what, "Cancelled, nothing changed.", 0);
+    else
+        notify(admin_what, *msg ? msg : ok ? "Done." : "It did not work.", !ok);
+    emit_menu();
+    return 0;
+}
+
+static void run_admin(const char *const *argv, const char *what)
+{
+    snprintf(admin_what, sizeof admin_what, "%s", what);
+    if (access("/usr/bin/pkexec", X_OK) != 0 && access("/bin/pkexec", X_OK) != 0) {
+        notify(what, "pkexec (polkit) is not installed, so the admin password cannot be asked.", 1);
+        fans_admin_done(0);
+        emit_menu();
+        return;
+    }
+    char copy[PATH_MAX];
+    const char *mount = getenv("APPDIR");
+    const char *args[8];
+    int n = 0;
+    for (; argv[n] && n < 7; n++) args[n] = argv[n];
+    args[n] = NULL;
+    /* root cannot read inside an AppImage (a FUSE mount of the user): copy the helper out */
+    if (mount && n > 1 && !strncmp(args[1], mount, strlen(mount))) {
+        snprintf(copy, sizeof copy, "%s.fand", monitor_log);
+        int in = open(args[1], O_RDONLY | O_CLOEXEC), out = open(copy, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
+        char b[65536];
+        ssize_t r;
+        while (in >= 0 && out >= 0 && (r = read(in, b, sizeof b)) > 0)
+            if (write(out, b, (size_t)r) != r) break;
+        if (in >= 0) close(in);
+        if (out >= 0) close(out);
+        args[1] = copy;
+    }
+    snprintf(admin_log, sizeof admin_log, "%s.admin", monitor_log);
+    pid_t p = fork();
+    if (p == 0) {
+        reset_child();
+        int n2 = open("/dev/null", O_RDONLY);
+        if (n2 >= 0) { dup2(n2, 0); if (n2 > 2) close(n2); }
+        int lg = open(admin_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); close(lg); }
+        execvp(args[0], (char *const *)args);
+        _exit(127);
+    }
+    int fd = p > 0 ? (int)syscall(SYS_pidfd_open, p, 0) : -1;
+    if (fd < 0 || sd_event_add_io(ev, NULL, fd, EPOLLIN, admin_ended, NULL) < 0) {
+        if (fd >= 0) close(fd);
+        if (p > 0) waitpid(p, NULL, 0);
+        fans_admin_done(0);
+    }
+    emit_menu();
+}
+
 /* ------------------------------------------------------------------ menu actions */
 
 static void quit_app(void)
@@ -666,6 +792,10 @@ static int clicked(sd_event_source *s, void *u)
 {
     int id = (int)(intptr_t)u;
     (void)s;
+    if (id >= FAN_ID_BASE) {
+        if (fans_clicked(id)) emit_menu();
+        return 0;
+    }
     if (id == M_MONITOR || id == M_STATUS)
         open_or_toggle_monitor(id == M_MONITOR);
     else if (id == M_SWITCH_OUT)
@@ -811,11 +941,40 @@ typedef struct {
     int toggle;     /* -1 = not a checkbox */
     int enabled;
     int separator;
+    int radio;
+    int submenu;
 } Item;
+
+/* Fan items live in tray/fans.c, ids from FAN_ID_BASE */
+static int valid_id(int id)
+{
+    FanItem2 f;
+    return (id >= M_ROOT && id < M_COUNT) || (id >= FAN_ID_BASE && fans_item(id, &f));
+}
+
+static int children_of(int id, int *out, int max)
+{
+    if (id >= FAN_ID_BASE) return fans_children(id, out, max);
+    if (id != M_ROOT) return 0;
+    int n = 0;
+    for (int c = M_ROOT + 1; c < M_COUNT && n < max; c++) {
+        out[n++] = c;
+        if (c == M_ECO && n < max) out[n++] = FAN_ID_BASE;
+    }
+    return n;
+}
 
 static Item item(int id)
 {
-    Item it = {NULL, NULL, -1, 1, 0};
+    Item it = {NULL, NULL, -1, 1, 0, 0, 0};
+    if (id >= FAN_ID_BASE) {
+        FanItem2 f;
+        if (fans_item(id, &f)) {
+            it.label = f.label; it.icon = f.icon; it.toggle = f.toggle; it.enabled = f.enabled;
+            it.separator = f.separator; it.radio = f.radio; it.submenu = f.submenu;
+        }
+        return it;
+    }
     switch (id) {
     case M_STATUS:
         it.label = cur.status[0] ? cur.status : "No freeze risk";
@@ -881,27 +1040,43 @@ static int append_props(sd_bus_message *m, int id)
     if (it.separator) put_s(m, "type", "separator");
     if (it.label) put_s(m, "label", it.label);
     if (it.icon) put_s(m, "icon-name", it.icon);
+    if (it.submenu) put_s(m, "children-display", "submenu");
+    if (!it.enabled) sd_bus_message_append(m, "{sv}", "enabled", "b", 0);
     if (it.toggle >= 0) {
-        put_s(m, "toggle-type", "checkmark");
+        put_s(m, "toggle-type", it.radio ? "radio" : "checkmark");
         sd_bus_message_append(m, "{sv}", "toggle-state", "i", (int32_t)it.toggle);
     }
     return sd_bus_message_close_container(m);
 }
 
-static int append_node(sd_bus_message *m, int id, int with_children)
+/* depth < 0 = the whole tree under id */
+static int append_node(sd_bus_message *m, int id, int depth)
 {
     sd_bus_message_open_container(m, 'r', "ia{sv}av");
     sd_bus_message_append(m, "i", (int32_t)id);
     append_props(m, id);
     sd_bus_message_open_container(m, 'a', "v");
-    if (with_children)
-        for (int c = M_ROOT + 1; c < M_COUNT; c++) {
+    if (depth != 0) {
+        int kids[64];
+        int n = children_of(id, kids, 64);
+        for (int i = 0; i < n; i++) {
             sd_bus_message_open_container(m, 'v', "(ia{sv}av)");
-            append_node(m, c, 0);
+            append_node(m, kids[i], depth < 0 ? -1 : depth - 1);
             sd_bus_message_close_container(m);
         }
+    }
     sd_bus_message_close_container(m);
     return sd_bus_message_close_container(m);
+}
+
+/* every id in the menu now, for GetGroupProperties with an empty list */
+static int all_ids(int id, int *out, int n, int max)
+{
+    if (n < max) out[n++] = id;
+    int kids[64];
+    int k = children_of(id, kids, 64);
+    for (int i = 0; i < k; i++) n = all_ids(kids[i], out, n, max);
+    return n;
 }
 
 static int send_reply(sd_bus_message *reply, int r)
@@ -918,14 +1093,15 @@ static int menu_get_layout(sd_bus_message *m, void *u, sd_bus_error *err)
     sd_bus_message *reply = NULL;
     int r = sd_bus_message_read(m, "ii", &parent, &depth);
     if (r < 0) return r;
-    if (parent < 0 || parent >= M_COUNT)
+    if (!valid_id(parent))
         return sd_bus_reply_method_errorf(m, "com.canonical.dbusmenu.Error", "no item %d", parent);
     refresh_state();
+    fans_refresh();
     snprintf(menu_status_sent, sizeof menu_status_sent, "%s", cur.status);
     r = sd_bus_message_new_method_return(m, &reply);
     if (r < 0) return r;
     r = sd_bus_message_append(reply, "u", revision);
-    if (r >= 0) r = append_node(reply, parent, parent == M_ROOT && depth != 0);
+    if (r >= 0) r = append_node(reply, parent, depth);
     return send_reply(reply, r);
 }
 
@@ -941,7 +1117,10 @@ static int menu_group_props(sd_bus_message *m, void *u, sd_bus_error *err)
     r = sd_bus_message_new_method_return(m, &reply);
     if (r < 0) return r;
     r = sd_bus_message_open_container(reply, 'a', "(ia{sv})");
-    for (int id = M_ROOT; id < M_COUNT && r >= 0; id++) {
+    int every[512];
+    int nall = all_ids(M_ROOT, every, 0, 512);
+    for (int j = 0; j < nall && r >= 0; j++) {
+        int id = every[j];
         int want = size == 0;
         for (size_t i = 0; i < size; i++) want |= ids[i] == id;
         if (!want) continue;
@@ -961,7 +1140,7 @@ static int menu_get_property(sd_bus_message *m, void *u, sd_bus_error *err)
     const char *name;
     int r = sd_bus_message_read(m, "is", &id, &name);
     if (r < 0) return r;
-    if (id > M_ROOT && id < M_COUNT) {
+    if (id != M_ROOT && valid_id(id)) {
         Item it = item(id);
         if (!strcmp(name, "label") && it.label) return sd_bus_reply_method_return(m, "v", "s", it.label);
         if (!strcmp(name, "icon-name") && it.icon) return sd_bus_reply_method_return(m, "v", "s", it.icon);
@@ -1004,6 +1183,10 @@ static int menu_event_group(sd_bus_message *m, void *u, sd_bus_error *err)
 static int menu_stale(void)
 {
     int r = refresh_state();
+    if (fans_refresh()) {
+        emit_menu();
+        r = 1;
+    }
     if (strcmp(menu_status_sent, cur.status)) {
         snprintf(menu_status_sent, sizeof menu_status_sent, "%s", cur.status);
         emit_menu();
@@ -1156,6 +1339,10 @@ static void setup_paths(void)
     snprintf(monitor_pid_file, sizeof monitor_pid_file, "%s/pc-panel/monitor.pid",
              (run && *run == '/') ? run : "/tmp");
     snprintf(alerts_file, sizeof alerts_file, "%s/pc-panel/alerts", (run && *run == '/') ? run : "/tmp");
+    snprintf(monitor_log, sizeof monitor_log, "%s/pc-panel/monitor.log", (run && *run == '/') ? run : "/tmp");
+    char rd[PATH_MAX];
+    snprintf(rd, sizeof rd, "%s/pc-panel", (run && *run == '/') ? run : "/tmp");
+    mkdir(rd, 0700);
 }
 
 int main(int argc, char **argv)
@@ -1200,6 +1387,8 @@ int main(int argc, char **argv)
     }
 
     load_tray_conf();
+    fans_run_admin = run_admin;
+    fans_init(self_dir, VERSION);
     watch_init();
     snprintf(cur.status, sizeof cur.status, "No freeze risk");
     tm.cpu_temp = tm.gpu_temp = NAN;

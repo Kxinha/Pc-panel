@@ -740,6 +740,12 @@ int main(int argc, char **argv) {
 
     /* Bake compact ~180 KiB glyph atlas once and immediately unload libfreetype */
     gfx_fonts_init();
+    if (gfx_fonts_error()) {
+        /* a window with no letters and no numbers helps nobody: say why and stop (exit 3,
+           the tray shows it as a notification) */
+        fprintf(stderr, "pc-panel-monitor: %s\n", gfx_fonts_error());
+        return 3;
+    }
 
     /* Headless PPM screenshot mode (same exact pure-C pixel pipeline!) */
     if (shot_path) {
@@ -787,14 +793,24 @@ int main(int argc, char **argv) {
     memset(&sa_u1, 0, sizeof(sa_u1));
     sa_u1.sa_handler = on_usr1; /* no SA_RESTART so poll() wakes instantly */
     sigaction(SIGUSR1, &sa_u1, NULL);
-    if (!app.demo_mode && !acquire_instance(&app, toggle_mode)) return 0;
+    if (!app.demo_mode && !acquire_instance(&app, toggle_mode)) {
+        fprintf(stderr, "pc-panel-monitor: already running%s\n", toggle_mode ? ", asked it to close" : "");
+        return 0;
+    }
     set_priority();
     lock_hot_memory();
 
     app.dpy = wl_display_connect(NULL);
     if (!app.dpy) {
-        fprintf(stderr, "pc-panel-monitor: cannot connect to Wayland display\n");
-        return 1;
+        const char *st = getenv("XDG_SESSION_TYPE");
+        if (!getenv("WAYLAND_DISPLAY") && st && !strcmp(st, "x11"))
+            fprintf(stderr, "pc-panel-monitor: the window needs a Wayland session and this one is X11; "
+                            "log in to a Wayland session (Plasma, GNOME, LXQt Wayland and others)\n");
+        else
+            fprintf(stderr, "pc-panel-monitor: cannot connect to the Wayland display%s%s\n",
+                    getenv("WAYLAND_DISPLAY") ? " " : " (WAYLAND_DISPLAY is not set)",
+                    getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "");
+        return 4;
     }
     app.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     app.reg = wl_display_get_registry(app.dpy);
