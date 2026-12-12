@@ -1,13 +1,17 @@
 %global debug_package %{nil}
+# Qt 6 is only for the update window, which falls back on notifications without it
+%global __requires_exclude ^libQt6
 Name:           pc-panel
 Version:        0.15.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
-URL:            https://github.com/Kxinha/ServerStats
+URL:            https://github.com/Kxinha/Pc-panel
 Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  gcc
+BuildRequires:  gcc-c++
+BuildRequires:  qt6-qtbase-devel
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  systemd-devel
 BuildRequires:  wayland-devel
@@ -19,6 +23,7 @@ Requires:       freetype
 Requires:       curl
 Requires:       libxkbcommon
 Recommends:     polkit
+Recommends:     qt6-qtbase-gui
 Recommends:     fontconfig
 
 %description
@@ -30,7 +35,7 @@ When closed, only the ~0.5 MiB tray icon remains at 0.00% CPU.
 %autosetup
 
 %build
-make CFLAGS="%{optflags}" LDFLAGS="%{build_ldflags}"
+make CFLAGS="%{optflags}" CXXFLAGS="%{optflags}" LDFLAGS="%{build_ldflags}"
 
 %install
 make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
@@ -42,6 +47,7 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_bindir}/pc-panel-monitor
 %{_bindir}/pc-panel-update
 %{_prefix}/lib/pc-panel/pc-panel-fand
+%{_prefix}/lib/pc-panel/update-dialog
 %{_datadir}/applications/pc-panel.desktop
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 

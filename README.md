@@ -9,11 +9,11 @@ left, at 0 % CPU.
 
 | You want | Command |
 |---|---|
-| Install for your user, no root | `curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh \| sh` |
-| Update | **Check for updates** in the tray menu downloads, checks and installs it |
-| Remove it | `curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh \| sh -s -- --uninstall` |
+| Install for your user, no root | `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh \| sh` |
+| Update | **Check for updates** in the tray menu asks, downloads, checks and installs it in one window |
+| Remove it | `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh \| sh -s -- --uninstall` |
 
-Other ways, from the [releases page](https://github.com/Kxinha/ServerStats/releases)
+Other ways, from the [releases page](https://github.com/Kxinha/Pc-panel/releases)
 (also on [GitLab](https://gitlab.com/kxinha/pc-panel/-/releases)):
 
 | System | How |
@@ -180,6 +180,8 @@ Fans go back to their own control when the service stops, and **Turn fan control
 - Any Liberation, DejaVu or Adwaita font, or whatever fontconfig calls sans-serif and monospace.
 - The window needs Wayland. In an X11 session the tray icon works and says so when clicked.
 - Fan control (optional): systemd, polkit, and a fan the kernel lets root change.
+- The update window (optional) is a small Qt 6 program; without Qt 6 the updater shows
+  notifications instead.
 - Built for x86_64. Elsewhere the quick installer compiles it when a C compiler and the headers exist.
 - Developed and tested on one Arch Linux machine with KDE Plasma 6. Reports are welcome.
 
@@ -188,8 +190,10 @@ Fans go back to their own control when the service stops, and **Turn fan control
 ```
 monitor/                     the monitor window (C: Wayland, data, alerts, 2D renderer, layout)
 fand/                        the optional fan control service (C, runs as root)
-tray/                        the tray icon (C, sd-bus, lightweight watchdog, animated icon)
-tests/                       alert rules, tray icon frames, partial redraw and isolated tray tests
+tray/                        the tray icon (C, sd-bus, lightweight watchdog, animated icon), the
+                             updater script and its Qt update window
+tests/                       alert rules, tray icon frames, partial redraw, fan menu and updater
+                             tests, all isolated from the desktop
 install.sh                   quick installer
 packaging/                   Arch, RPM and AppImage recipes
 ```

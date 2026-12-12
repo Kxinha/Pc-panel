@@ -1,9 +1,9 @@
 #!/bin/sh
 # PC Panel installer (100% Pure C, ZERO Python, ZERO browser, ZERO GPU context).
-#   curl -fsSL https://raw.githubusercontent.com/Kxinha/ServerStats/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh | sh
 # Options:  --uninstall  remove everything this script installed
 set -eu
-REPO="Kxinha/ServerStats"
+REPO="Kxinha/Pc-panel"
 PREFIX="$HOME/.local"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
 OLD_UNIT="$CONF/systemd/user/pc-panel.service"
@@ -27,7 +27,7 @@ if [ "$ACTION" = uninstall ]; then
         pkexec /usr/local/sbin/pc-panel-fand --uninstall || echo "Fan control stays: run pkexec /usr/local/sbin/pc-panel-fand --uninstall" >&2
     fi
     rm -f "$PREFIX/bin/pc-panel" "$PREFIX/bin/pc-panel-tray" "$PREFIX/bin/pc-panel-monitor" \
-          "$PREFIX/lib/pc-panel/pc-panel-fand" "$PREFIX/bin/pc-panel-update" "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
+          "$PREFIX/lib/pc-panel/pc-panel-fand" "$PREFIX/lib/pc-panel/update-dialog" "$PREFIX/bin/pc-panel-update" "$OLD_UNIT" "$AUTOSTART" "$PREFIX/share/applications/pc-panel.desktop" \
           "$PREFIX"/share/icons/hicolor/scalable/apps/pc-panel*.svg \
           "$PREFIX/share/pc-panel/page.html"
     systemctl --user daemon-reload 2>/dev/null || true
@@ -98,6 +98,20 @@ elif command -v cc >/dev/null; then
 fi
 [ -n "$MONITOR" ] || { echo "Error: pc-panel-monitor requires wayland-client, libxkbcommon and freetype2 headers." >&2; rm -f "$OUT_TRAY" "$OUT_MON"; exit 1; }
 
+# The update window (Qt 6): the one in the release bundle when it runs here, else built when Qt 6
+# Widgets and a C++ compiler are there. Without it the updater uses notifications.
+DIALOG=""
+OUT_DIALOG=""
+if [ -x "$SRC/bin/pc-panel-update-dialog" ] && { "$SRC/bin/pc-panel-update-dialog" >/dev/null 2>&1; [ $? = 2 ]; }; then
+    DIALOG="$SRC/bin/pc-panel-update-dialog"
+elif command -v c++ >/dev/null && command -v pkg-config >/dev/null && pkg-config --exists Qt6Widgets 2>/dev/null; then
+    OUT_DIALOG="$(mktemp)"
+    if c++ -std=c++17 -O2 -fPIC $(pkg-config --cflags Qt6Widgets) -o "$OUT_DIALOG" "$SRC/tray/update-dialog.cpp" \
+          $(pkg-config --libs Qt6Widgets) 2>/dev/null; then
+        DIALOG="$OUT_DIALOG"
+    fi
+fi
+
 FRESH=no
 [ -e "$PREFIX/bin/pc-panel-monitor" ] || [ -e "$PREFIX/bin/pc-panel-tray" ] || FRESH=yes
 
@@ -113,6 +127,7 @@ done
 put 755 "$MONITOR" "$PREFIX/bin/pc-panel-monitor"
 put 755 "$SRC/tray/pc-panel-update" "$PREFIX/bin/pc-panel-update"
 [ -n "$FAND" ] && put 755 "$FAND" "$PREFIX/lib/pc-panel/pc-panel-fand"
+[ -n "$DIALOG" ] && put 755 "$DIALOG" "$PREFIX/lib/pc-panel/update-dialog"
 if [ -n "$TRAY" ]; then
     put 755 "$TRAY" "$PREFIX/bin/pc-panel-tray"
     mkdir -p "$PREFIX/share/applications"
@@ -124,6 +139,7 @@ fi
 [ -n "$OUT_TRAY" ] && rm -f "$OUT_TRAY"
 [ -n "$OUT_MON" ] && rm -f "$OUT_MON"
 [ -n "$OUT_FAND" ] && rm -f "$OUT_FAND"
+[ -n "$OUT_DIALOG" ] && rm -f "$OUT_DIALOG"
 
 if [ "$FRESH" = yes ] && [ "$ACTION" = install ] && [ -n "$TRAY" ]; then
     mkdir -p "$(dirname "$AUTOSTART")"

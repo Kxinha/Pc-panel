@@ -10,3 +10,4 @@ src/
 *.tar.gz
 *.tmp
 bin/pc-panel-monitor
+bin/

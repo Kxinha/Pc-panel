@@ -1001,7 +1001,7 @@ static int install(const char *user)
     fprintf(u,
             "[Unit]\n"
             "Description=PC Panel fan control\n"
-            "Documentation=https://github.com/Kxinha/ServerStats\n"
+            "Documentation=https://github.com/Kxinha/Pc-panel\n"
             "After=systemd-modules-load.service nvidia-persistenced.service\n"
             "\n"
             "[Service]\n"
