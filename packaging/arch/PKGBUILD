@@ -4,11 +4,12 @@ pkgver=0.15.0
 pkgrel=1
 pkgdesc="100% pure C 2D Wayland hardware monitor (0 GPU, 0 Python, 0 browser, 0 Cairo/Pango), with tray icon"
 arch=('x86_64' 'aarch64')
-url="https://github.com/Kxinha/ServerStats"
+url="https://github.com/Kxinha/Pc-panel"
 license=('MIT')
 depends=('systemd-libs' 'glibc' 'wayland' 'libxkbcommon' 'freetype2' 'ttf-font' 'curl')
-makedepends=('pkgconf')
-optdepends=('nvidia-utils: NVIDIA graphics card readings and fan control via NVML'
+makedepends=('pkgconf' 'qt6-base')
+optdepends=('qt6-base: the update window (without it the updater uses notifications)'
+            'nvidia-utils: NVIDIA graphics card readings and fan control via NVML'
             'polkit: enabling fan control from the tray menu (pkexec)'
             'fontconfig: finds fonts outside the usual paths')
 install=pc-panel.install

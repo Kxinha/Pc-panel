@@ -88,6 +88,41 @@ static void emit_menu(void)
     sd_bus_emit_signal(bus, MENU_PATH, MENU_IFACE, "LayoutUpdated", "ui", revision, (int32_t)0);
 }
 
+static int children_of(int id, int *out, int max);
+static int all_ids(int id, int *out, int n, int max);
+static int append_props(sd_bus_message *m, int id);
+
+/* After a fan choice. Plasma keeps the items of a submenu between openings, and Qt has
+   already checked the clicked radio item by itself, so the one checked before would stay
+   checked too. Every fan item gets its state again (ItemsPropertiesUpdated) and every fan
+   submenu is laid out again (LayoutUpdated with that submenu as parent). */
+static void emit_fans_changed(void)
+{
+    int ids[512];
+    int n = all_ids(FAN_ID_BASE, ids, 0, 512);
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_signal(bus, &m, MENU_PATH, MENU_IFACE, "ItemsPropertiesUpdated") >= 0) {
+        int r = sd_bus_message_open_container(m, 'a', "(ia{sv})");
+        for (int i = 0; i < n && r >= 0; i++) {
+            r = sd_bus_message_open_container(m, 'r', "ia{sv}");
+            if (r >= 0) r = sd_bus_message_append(m, "i", (int32_t)ids[i]);
+            if (r >= 0) r = append_props(m, ids[i]);
+            if (r >= 0) r = sd_bus_message_close_container(m);
+        }
+        if (r >= 0) r = sd_bus_message_close_container(m);
+        if (r >= 0) r = sd_bus_message_append(m, "a(ias)", 0);
+        if (r >= 0) sd_bus_send(bus, m, NULL);
+        sd_bus_message_unref(m);
+    }
+    revision++;
+    sd_bus_emit_signal(bus, MENU_PATH, MENU_IFACE, "LayoutUpdated", "ui", revision, (int32_t)0);
+    for (int i = 0; i < n; i++) {
+        int kids[64];
+        if (children_of(ids[i], kids, 64) > 0)
+            sd_bus_emit_signal(bus, MENU_PATH, MENU_IFACE, "LayoutUpdated", "ui", revision, (int32_t)ids[i]);
+    }
+}
+
 static pid_t monitor_running_pid(void)
 {
     int fd = open(monitor_pid_file, O_RDONLY | O_CLOEXEC);
@@ -793,7 +828,7 @@ static int clicked(sd_event_source *s, void *u)
     int id = (int)(intptr_t)u;
     (void)s;
     if (id >= FAN_ID_BASE) {
-        if (fans_clicked(id)) emit_menu();
+        if (fans_clicked(id)) emit_fans_changed();
         return 0;
     }
     if (id == M_MONITOR || id == M_STATUS)
@@ -1195,18 +1230,37 @@ static int menu_stale(void)
     return r;
 }
 
+/* A fan submenu is always sent again when it opens: it is small, and the host may still
+   show a radio item it checked by itself on the last click. */
 static int menu_about_to_show(sd_bus_message *m, void *u, sd_bus_error *err)
 {
     (void)u; (void)err;
-    return sd_bus_reply_method_return(m, "b", menu_stale());
+    int32_t id = 0;
+    int r = sd_bus_message_read(m, "i", &id);
+    if (r < 0) return r;
+    int stale = menu_stale();
+    return sd_bus_reply_method_return(m, "b", stale || id >= FAN_ID_BASE);
 }
 
 static int menu_about_to_show_group(sd_bus_message *m, void *u, sd_bus_error *err)
 {
     (void)u; (void)err;
-    if (menu_stale())
-        return sd_bus_reply_method_return(m, "aiai", 1, (int32_t)0, 0);
-    return sd_bus_reply_method_return(m, "aiai", 0, 0);
+    const int32_t *ids = NULL;
+    size_t size = 0;
+    int r = sd_bus_message_read_array(m, 'i', (const void **)&ids, &size);
+    if (r < 0) return r;
+    size /= sizeof(int32_t);
+    int stale = menu_stale();
+    sd_bus_message *reply = NULL;
+    r = sd_bus_message_new_method_return(m, &reply);
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(reply, 'a', "i");
+    if (r >= 0 && stale) r = sd_bus_message_append(reply, "i", (int32_t)0);
+    for (size_t i = 0; i < size && r >= 0; i++)
+        if (ids[i] >= FAN_ID_BASE && valid_id(ids[i])) r = sd_bus_message_append(reply, "i", ids[i]);
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    if (r >= 0) r = sd_bus_message_append(reply, "ai", 0);
+    return send_reply(reply, r);
 }
 
 static int menu_prop(sd_bus *b, const char *path, const char *iface, const char *prop, sd_bus_message *reply,
