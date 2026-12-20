@@ -8,6 +8,7 @@ typedef struct {
 } EnergyCounter;
 
 typedef struct {
+    char drm_hwmon[32];  /* selected DRM device, empty for NVML */
     EnergyCounter zones[32];
     int count;
 } PowerReader;

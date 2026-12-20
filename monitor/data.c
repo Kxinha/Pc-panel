@@ -293,16 +293,9 @@ static struct {
     unsigned long long prev_idle[MAX_CORES + 1];
     bool has_cpu_prev;
 
-    /* CPU power */
-    char cpu_pwr_path[256];
-    bool cpu_pwr_is_rapl;
-    unsigned long long prev_rapl_uj;
-    bool has_rapl_prev;
-
     /* AMD fallback GPU */
     char amd_busy_path[256];
     char amd_temp_path[256];
-    char amd_pwr_path[256];
     char amd_vram_used[256];
     char amd_vram_tot[256];
 
@@ -429,38 +422,6 @@ static void discover_cpu_info(Telemetry *tm) {
         fclose(f);
     }
     if (!tm->cpu_name[0]) snprintf(tm->cpu_name, sizeof(tm->cpu_name), "CPU (%dT)", g_st.ncpus);
-
-    /* 1. AMD Ryzen 7000/9000 APU/iGPU socket PPT power (readable without root!) */
-    for (int card = 0; card < 8 && !g_st.cpu_pwr_path[0]; card++) {
-        char p[256], v[32];
-        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/vendor", card);
-        if (!read_file_str(p, v, sizeof(v)) || strcmp(v, "0x1002") != 0) continue;
-        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/gpu_metrics", card);
-        int fd = open(p, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        unsigned char hdr[4] = {0};
-        ssize_t n = read(fd, hdr, 4);
-        close(fd);
-        if (n < 4 || hdr[2] < 2) continue; /* rev >= 2 = Ryzen APU/iGPU whole-socket PPT */
-        snprintf(p, sizeof(p), "/sys/class/drm/card%d/device/hwmon", card);
-        DIR *d = opendir(p);
-        if (!d) continue;
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
-            char cand[320];
-            snprintf(cand, sizeof(cand), "%.200s/%.60s/power1_average", p, de->d_name);
-            if (access(cand, R_OK) == 0) { snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "%.255s", cand); break; }
-            snprintf(cand, sizeof(cand), "%.200s/%.60s/power1_input", p, de->d_name);
-            if (access(cand, R_OK) == 0) { snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "%.255s", cand); break; }
-        }
-        closedir(d);
-    }
-    /* 2. Fallback: Intel/AMD RAPL energy_uj if readable */
-    if (!g_st.cpu_pwr_path[0] && access("/sys/class/powercap/intel-rapl:0/energy_uj", R_OK) == 0) {
-        snprintf(g_st.cpu_pwr_path, sizeof(g_st.cpu_pwr_path), "/sys/class/powercap/intel-rapl:0/energy_uj");
-        g_st.cpu_pwr_is_rapl = true;
-    }
 }
 
 static void add_temp_src(const char *label, const char *path, double lim, bool is_cpu, bool is_nvme, const char *hint) {
@@ -787,7 +748,7 @@ static void discover_amd_gpu_fallback(Telemetry *tm) {
                 while ((de = readdir(d))) {
                     if (strncmp(de->d_name, "hwmon", 5) != 0) continue;
                     snprintf(g_st.amd_temp_path, sizeof(g_st.amd_temp_path), "%.180s/%.50s/temp1_input", hdir, de->d_name);
-                    snprintf(g_st.amd_pwr_path, sizeof(g_st.amd_pwr_path), "%.180s/%.50s/power1_input", hdir, de->d_name);
+                    snprintf(g_st.reader.drm_hwmon, sizeof g_st.reader.drm_hwmon, "%.31s", de->d_name);
                     break;
                 }
                 closedir(d);
@@ -932,7 +893,7 @@ static void ping_round(void) {
 
 /* ---------------- Per-Sample Pure-C Collection (< 1 ms!) ---------------- */
 
-static void sample_cpu(Telemetry *tm, double dt) {
+static void sample_cpu(Telemetry *tm) {
     static char sbuf[16384];
     if (read_hot("/proc/stat", sbuf, sizeof(sbuf)) > 0) {
         int core_cnt = 0;
@@ -996,23 +957,6 @@ static void sample_cpu(Telemetry *tm, double dt) {
     if (read_hot_str("/proc/pressure/cpu", buf, sizeof(buf))) {
         char *p = strstr(buf, "avg10=");
         if (p) tm->cpu_psi = strtod(p + 6, NULL);
-    }
-
-    tm->cpu_w = NAN;
-    /* CPU Package Watts */
-    if (g_st.cpu_pwr_path[0]) {
-        long long v = 0;
-        if (read_hot_ll(g_st.cpu_pwr_path, &v)) {
-            if (g_st.cpu_pwr_is_rapl) {
-                if (g_st.has_rapl_prev && dt > 0.1 && (unsigned long long)v >= g_st.prev_rapl_uj) {
-                    tm->cpu_w = ((double)((unsigned long long)v - g_st.prev_rapl_uj) / 1e6) / dt;
-                }
-                g_st.prev_rapl_uj = (unsigned long long)v;
-                g_st.has_rapl_prev = true;
-            } else {
-                tm->cpu_w = v / 1e6;
-            }
-        }
     }
 }
 
@@ -1180,7 +1124,6 @@ static void sample_gpu(Telemetry *tm, double now) {
         if (g_st.amd_temp_path[0] && read_hot_ll(g_st.amd_temp_path, &v)) {
             tm->gpu_temp = v / 1000.0;
         }
-        if (g_st.amd_pwr_path[0] && read_hot_ll(g_st.amd_pwr_path, &v)) tm->gpu_w = v / 1e6;
         if (read_hot_ll(g_st.amd_vram_used, &v)) tm->vram_mib = v / (1024.0 * 1024.0);
         if (read_hot_ll(g_st.amd_vram_tot, &v)) tm->vram_tot_mib = v / (1024.0 * 1024.0);
     } else if (g_st.intel_idle_path[0] || g_st.intel_freq_path[0]) {
@@ -1727,6 +1670,7 @@ static void bg_pass(Telemetry *bt, double now, bool force_procs) {
     bt->gpu_w = NAN;
     sample_gpu(bt, now);
     power_read(&g_st.reader, "/sys/class", now, &bt->power);
+    if (g_st.reader.drm_hwmon[0]) bt->gpu_w = bt->power.drm_w;
     bg_read_sensors(now);
     bg_read_space(now);
     sample_headset(bt, now);
@@ -1839,20 +1783,19 @@ static void fast_pass(Telemetry *tm) {
     tm->connected = true;
     tm->has_data = true;
 
-    sample_cpu(tm, dt);
+    sample_cpu(tm);
     sample_mem(tm);
     apply_slow(tm, now_mono);
     sample_thermals_fans(tm);
     sample_disks(tm, dt);
     sample_net(tm, dt);
 
-    bool shared = tm->gpu_shared || (g_st.amd_pwr_path[0] &&
-        !strncmp(g_st.cpu_pwr_path, g_st.amd_pwr_path, strlen(g_st.amd_pwr_path) - strlen("input")));
     if (tm->bg_age > 4) {
-        tm->power = (PowerReadings){.watts = NAN};
+        tm->power = (PowerReadings){.watts = NAN, .cpu_w = NAN, .drm_w = NAN};
         tm->gpu_w = NAN;
     }
-    power_select(&tm->power, tm->cpu_w, tm->gpu_w, shared);
+    tm->cpu_w = tm->power.cpu_w;
+    power_select(&tm->power, tm->cpu_w, tm->gpu_w, tm->gpu_shared || tm->power.shared_package);
     tm->pot_cpu = tm->cpu_w;
     tm->pot_gpu = tm->gpu_w;
     tm->pot_tot = tm->power.watts;
@@ -2091,6 +2034,9 @@ void data_fill_demo(Telemetry *tm, bool gaming) {
     tm->has_power = true;
     tm->pot_cpu = tm->cpu_w; tm->pot_gpu = tm->gpu_w; tm->pot_tot = tm->cpu_w + tm->gpu_w;
     strcpy(tm->power.source, "System power");
+    tm->power.scope = POWER_PLATFORM;
+    tm->power.cpu_w = tm->cpu_w;
+    strcpy(tm->power.cpu_source, "AMD socket PPT");
     tm->pot_tot += 28;
     tm->power.watts = tm->pot_tot;
     tm->power.meters[0] = (Meter){"Board +12V", 12.08, 'V'};

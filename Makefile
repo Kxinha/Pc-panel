@@ -4,7 +4,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
 CXXFLAGS ?= -O2 -pipe
-VERSION := 0.17.0
+VERSION := 0.17.1
 ARCH := $(shell uname -m)
 
 MONITOR_SRCS := monitor/main.c monitor/clean.c monitor/data.c monitor/power.c monitor/alerts.c monitor/gfx.c monitor/render.c \

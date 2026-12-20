@@ -97,11 +97,20 @@ typedef struct {
     char unit;
 } Meter;
 
+/* Higher priority sources replace narrower readings, never add to them. */
+typedef enum {
+    POWER_MISSING, POWER_COMPONENTS, POWER_BATTERY, POWER_PLATFORM, POWER_PSU
+} PowerScope;
+
 typedef struct {
     int count;
     Meter meters[MAX_METERS];
     double watts;
+    PowerScope scope;
     char source[64];
+    double cpu_w, drm_w;
+    char cpu_source[48];
+    bool shared_package;
 } PowerReadings;
 
 typedef struct {

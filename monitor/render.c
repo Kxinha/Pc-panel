@@ -956,43 +956,70 @@ static void draw_game_bay(Gfx *g, const Palette *p, const Telemetry *tm,
     }
 }
 
+static const char *power_title(const Telemetry *tm) {
+    switch (tm->power.scope) {
+        case POWER_PSU: return "TOTAL · PSU";
+        case POWER_PLATFORM: return "TOTAL · SYSTEM";
+        case POWER_BATTERY: return "BATTERY DISCHARGE";
+        case POWER_COMPONENTS: return tm->power.shared_package || tm->gpu_shared
+                                     ? "CPU + iGPU PACKAGE" : "TOTAL · CPU + GPU";
+        default: return "TOTAL UNAVAILABLE";
+    }
+}
+
+static void format_watts(char *buf, size_t size, double value) {
+    if (!isfinite(value)) snprintf(buf, size, "—");
+    else if (value < 10) snprintf(buf, size, "%.1f W", value);
+    else snprintf(buf, size, "%.0f W", value);
+}
+
 static void draw_power_bay(Gfx *g, const Palette *p, const Telemetry *tm,
                            double x, double y, double w, double h) {
-    const double pad = 16.0;
-    double ix = x + pad, iy = y + 10, iw = w - pad * 2;
-    const char *st = "LIVE";
-    if (!isnan(tm->pot_normal) && !isnan(tm->pot_tot)) {
-        if (tm->pot_peak24 > 0 && tm->pot_tot >= tm->pot_peak24 * 0.95 && tm->pot_tot > 160) st = "NEAR PEAK";
-        else if (tm->pot_tot <= tm->pot_normal * 1.15) st = "NORMAL";
-        else st = "HIGH";
+    double ix = x + 16, iy = y + 10, iw = w - 32;
+    bool large = iw >= 550 && h >= 215;
+    bool shared = tm->power.shared_package || tm->gpu_shared;
+    Color accent = nv_color(p, tm->nv_pot, p->pot);
+    draw_bay_header(g, p, ix, iy, iw, p->pot, "POWER", power_title(tm),
+                    !tm->has_power ? NULL : tm->nv_pot ? "LIMIT" : "LIVE", tm->nv_pot);
+    char total[32], cpu[24], gpu[24], avg[24], energy[32];
+    format_watts(total, sizeof total, tm->pot_tot);
+    format_watts(cpu, sizeof cpu, tm->pot_cpu);
+    format_watts(gpu, sizeof gpu, tm->pot_gpu);
+    format_watts(avg, sizeof avg, tm->pot_normal);
+    if (!tm->has_power) strcpy(energy, "—");
+    else if (tm->pot_today_wh >= 1000) snprintf(energy, sizeof energy, "%.2f kWh", tm->pot_today_wh / 1000);
+    else snprintf(energy, sizeof energy, "%.1f Wh", tm->pot_today_wh);
+
+    double cy = iy + 23;
+    double hero_w = large ? 174 : iw >= 420 ? 126 : 103;
+    int font = large ? F_HERO_NUM : F_BIG_NUM;
+    if (gfx_text_width(font, total) > hero_w - 5) font = large ? F_BIG_NUM : F_MED_NUM;
+    text_r(g, font, accent, 1, ix, cy, hero_w - 5, 0, total);
+    double col = (iw - hero_w) / 4.25;
+    const char *labels[] = {"CPU", shared ? "iGPU" : "GPU", "AVG", "SESSION"};
+    const char *values[] = {cpu, shared && !isfinite(tm->pot_gpu) ? "incl." : gpu, avg, energy};
+    Color colors[] = {p->cpu, p->gpu, p->ink2, p->ink};
+    for (int i = 0; i < 4; ++i) {
+        double left = ix + hero_w + col*i;
+        double width = i == 3 ? ix + iw - left : col - 4;
+        int f = large && i < 2 ? F_MED_NUM : F_MONO_B;
+        if (gfx_text_width(f, values[i]) > width) f = F_SUB;
+        text_r(g, F_MICRO, p->muted, 1, left, cy+1, width, 0, labels[i]);
+        text_r(g, f, colors[i], 1, left, cy+16, width, 0, values[i]);
     }
-    draw_bay_header(g, p, ix, iy, iw, p->pot, "POWER", tm->power.source, !tm->has_power ? "N/A" : tm->nv_pot ? "LIMIT" : st, tm->nv_pot);
 
-    double cy = iy + 22;
-    char wt[24], wc[20], wg[20], wn[20], wh[24];
-    if (!isnan(tm->pot_tot)) snprintf(wt, sizeof(wt), "%.0f", tm->pot_tot); else snprintf(wt, sizeof(wt), "—");
-    if (!isnan(tm->pot_cpu)) snprintf(wc, sizeof(wc), "%.0f W", tm->pot_cpu); else snprintf(wc, sizeof(wc), "—");
-    if (!isnan(tm->pot_gpu)) snprintf(wg, sizeof(wg), "%.0f W", tm->pot_gpu); else snprintf(wg, sizeof(wg), "—");
-    if (!isnan(tm->pot_normal)) snprintf(wn, sizeof(wn), "%.0f W", tm->pot_normal); else snprintf(wn, sizeof(wn), "—");
-    if (!tm->has_power) snprintf(wh, sizeof wh, "—");
-    else if (tm->pot_today_wh >= 1000) snprintf(wh, sizeof(wh), "%.2f kWh", tm->pot_today_wh / 1000.0);
-    else snprintf(wh, sizeof(wh), "%.1f Wh", tm->pot_today_wh);
-
-    double nw = gfx_text(g, F_BIG_NUM, nv_color(p, tm->nv_pot, p->ink), 1.0, ix, cy, 100, 0, wt);
-    gfx_text(g, F_TITLE, p->muted, 0.9, ix + nw + 4, cy + 14, 24, 0, "W");
-
-    double kx = ix + nw + 34, kw = (ix + iw - kx) / 4.0;
-    draw_kv(g, p, kx, cy, kw - 4, "CPU", wc, p->cpu);
-    draw_kv(g, p, kx + kw, cy, kw - 4, "GPU", wg, p->gpu);
-    draw_kv(g, p, kx + kw * 2, cy, kw - 4, "AVG", wn, p->ink2);
-    draw_kv(g, p, kx + kw * 3, cy, kw, "SESSION", wh, p->ink);
-
-    double by = cy + 40;
-    double ptop = fmax(50.0, fmax(isnan(tm->pot_tot) ? 0 : tm->pot_tot, isnan(tm->pot_peak24) ? 200 : tm->pot_peak24));
-    double ppct = isnan(tm->pot_tot) ? 0 : 100.0 * tm->pot_tot / ptop;
-    double ntick = isnan(tm->pot_normal) ? 0 : 100.0 * tm->pot_normal / ptop;
-    draw_bar(g, p, ix, by, iw, 5.0, ppct, nv_color(p, tm->nv_pot, p->pot), ntick);
-
+    /* Trace colors match the readings. Only a component sum has a known split. */
+    double by = cy + (large ? 50 : 39);
+    if (tm->power.scope == POWER_COMPONENTS && tm->pot_tot > 0 && !shared) {
+        double split = iw * tm->pot_cpu / tm->pot_tot;
+        gfx_rect(g, ix, by, split, 4, p->cpu, .9);
+        gfx_rect(g, ix+split, by, iw-split, 4, p->gpu, .9);
+    } else if (tm->has_power) {
+        double peak = fmax(tm->pot_tot, fmax(1, tm->pot_peak24));
+        draw_bar(g, p, ix, by, iw, 4, 100*tm->pot_tot/peak, accent, 100*tm->pot_normal/peak);
+    } else {
+        gfx_rect(g, ix, by, iw, 1, p->line, 1);
+    }
     if (tm->power.count && h >= 166) {
         char line[192] = "";
         for (int i=0, n=0; i<tm->power.count && n<3; i++) {
@@ -1485,14 +1512,22 @@ static void metric(Table *t, Color color, const char *key, double value, const c
     entry(t,color,key,s);
 }
 
-static void power_rows(Table *t, const Palette *p, const Telemetry *tm) {
-    entry(t,p->pot,"POWER",NULL);
-    metric(t,nv_color(p,tm->nv_pot,p->pot),tm->power.source,tm->pot_tot,"W");
-    metric(t,p->cpu,"CPU package",tm->pot_cpu,"W");
-    metric(t,p->gpu,"GPU",tm->pot_gpu,"W");
-    metric(t,p->ink,"Rolling average",tm->pot_normal,"W");
+static void power_rows(Table *t, const Palette *p, const Telemetry *tm, bool chart) {
+    if (!chart) {
+        entry(t,p->pot,"POWER",NULL);
+        metric(t,nv_color(p,tm->nv_pot,p->pot),power_title(tm),tm->pot_tot,"W");
+        metric(t,p->cpu,"CPU package",tm->pot_cpu,"W");
+        if (tm->power.shared_package || tm->gpu_shared) entry(t,p->gpu,"iGPU","Included in package");
+        else metric(t,p->gpu,"GPU",tm->pot_gpu,"W");
+        metric(t,p->ink,"Rolling average",tm->pot_normal,"W");
+    }
+    if (tm->power.scope == POWER_COMPONENTS && !tm->power.shared_package && !tm->gpu_shared)
+        entry(t,p->pot,"Coverage","CPU + GPU only");
+    else if (tm->has_power) entry(t,p->pot,"Source",tm->power.source);
+    else entry(t,p->muted,"Total","No complete reading");
+    entry(t,p->cpu,"CPU sensor",tm->power.cpu_source[0] ? tm->power.cpu_source : "Unavailable");
     metric(t,p->ink,"Peak",tm->pot_peak24,"W");
-    metric(t,p->ink,"Energy since source change",tm->has_power ? tm->pot_today_wh : NAN,"Wh");
+    if (!chart) metric(t,p->ink,"Energy since source change",tm->has_power ? tm->pot_today_wh : NAN,"Wh");
     entry(t,p->pot,"SENSORS  /  independent readings",NULL);
     if (!tm->power.count) entry(t,p->muted,"No extra readable sensors","");
     for (int i=0; i<tm->power.count; ++i) {
@@ -1618,7 +1653,17 @@ static void show_table(Gfx *g, const Palette *p, const Telemetry *tm, RenderStat
     }
     if (rs->alert_details) alert_rows(&t,p,tm);
     else {
-        power_rows(&t,p,tm);
+        bool chart = rs->power_details && width >= 400 && g->h >= 365;
+        if (chart) {
+            int h = fmin(320, g->h/2);
+            g->pointer = rs->pointer;
+            g->mouse_x = rs->mouse_x;
+            g->mouse_y = rs->mouse_y;
+            if (gfx_region_begin(g)) draw_power_bay(g,p,tm,x,top,width,h);
+            gfx_region_end(g);
+            top += h;
+        }
+        power_rows(&t,p,tm,chart);
         if (!detail) numeric_rows(&t,p,tm);
     }
     bool stacked = cw < 345 || (rs->alert_details && cw < 700);

@@ -78,10 +78,20 @@ refreshes every 3 seconds. Alert changes can update the display sooner.
 The monitor reads accessible [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html),
 [power supply](https://docs.kernel.org/power/power_supply_class.html) and
 [powercap](https://docs.kernel.org/power/powercap/powercap.html) channels. The main reading
-prefers a platform meter (RAPL psys or an explicitly labeled system channel), then a
-discharging system battery. Battery power can also come from voltage times current.
-Otherwise the panel marks the available CPU and GPU readings as partial. A shared package
-is counted once. Separate voltage rails, subsystem meters and charging power are listed
+prefers a [supported PSU total](https://docs.kernel.org/hwmon/corsair-psu.html), then a
+platform meter (RAPL psys or a system channel), then a discharging system battery.
+
+When there is no system meter, **Total · CPU + GPU** adds the CPU package and the
+discrete GPU. This excludes other components such as drives and motherboard power.
+Integrated graphics count once within the package. If only the discrete GPU is readable,
+the total stays blank and the GPU reading remains visible.
+
+Press **P** for the power chart, coverage, CPU sensor and individual readings. CPU watts
+come from readable RAPL package counters, an AMD socket PPT sensor or a labeled CPU
+package channel. On Ryzen desktops with PCI ID 13c0 or 164e, the monitor handles the
+PPT scaling quirk that could turn 51 W into a displayed 0 W.
+
+Separate voltage rails, subsystem meters and charging power are listed
 individually. A wall reading requires a suitable meter. The average, peak, energy and main
 trace restart when the source changes.
 
