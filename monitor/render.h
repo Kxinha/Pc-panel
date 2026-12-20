@@ -8,7 +8,8 @@
 typedef enum {
     MODE_MONOLITH = 0,
     MODE_FOCUS    = 1,
-    MODE_ZEN      = 2
+    MODE_ZEN      = 2,
+    MODE_NUMBERS  = 3
 } DisplayMode;
 
 #define NUM_THEMES 10
@@ -24,7 +25,14 @@ typedef enum {
     ACT_TOGGLE_FS,
     ACT_NEXT_OUTPUT,
     ACT_TOGGLE_ALERTS,
-    ACT_NEXT_ALERT_PAGE
+    ACT_MODE_NUMBERS,
+    ACT_REFRESH,
+    ACT_POWER,
+    ACT_CLEAN,
+    ACT_CONFIRM_CLEAN,
+    ACT_CANCEL,
+    ACT_LIMIT_UP,
+    ACT_LIMIT_DOWN
 } ClickAction;
 
 typedef struct {
@@ -38,7 +46,12 @@ typedef struct {
     bool fullscreen;
     bool zen_reveal;
     bool alert_details;
-    int alert_page;
+    bool power_details, clean_confirm;
+    int clean_result;
+    int refresh, power_limit;
+    int scroll, max_scroll;
+    bool pointer;
+    double mouse_x, mouse_y;
     int noutputs;
     char output_label[32];
     int nzones;

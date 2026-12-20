@@ -4,10 +4,10 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
 CXXFLAGS ?= -O2 -pipe
-VERSION := 0.16.0
+VERSION := 0.17.0
 ARCH := $(shell uname -m)
 
-MONITOR_SRCS := monitor/main.c monitor/data.c monitor/alerts.c monitor/gfx.c monitor/render.c \
+MONITOR_SRCS := monitor/main.c monitor/clean.c monitor/data.c monitor/power.c monitor/alerts.c monitor/gfx.c monitor/render.c \
                 monitor/proto/xdg-shell-protocol.c monitor/proto/xdg-decoration-protocol.c \
                 monitor/proto/xdg-toplevel-icon-protocol.c
 MONITOR_CFLAGS := $(shell $(PKG_CONFIG) --cflags freetype2 2>/dev/null)
@@ -47,7 +47,7 @@ bin/pc-panel-update-dialog: tray/update-dialog.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -fPIC -Wall -Wextra $(QT_CFLAGS) -o $@ tray/update-dialog.cpp $(LDFLAGS) $(QT_LIBS)
 
 # Native 2D CPU monitor: pure C Wayland wl_shm + direct pixel engine (0 GPU, 0 Python, 0 Cairo/Pango)
-bin/pc-panel-monitor: $(MONITOR_SRCS) monitor/data.h monitor/gfx.h monitor/render.h
+bin/pc-panel-monitor: $(MONITOR_SRCS) monitor/data.h monitor/power.h monitor/gfx.h monitor/render.h
 	@mkdir -p bin
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -DVERSION='"$(VERSION)"' $(MONITOR_CFLAGS) -o $@ $(MONITOR_SRCS) $(LDFLAGS) $(MONITOR_LIBS)
 
@@ -88,19 +88,21 @@ check: bin/pc-panel-monitor bin/pc-panel-tray bin/pc-panel-fand $(DIALOG)
 	sh -n tests/fand.sh
 	# fan service against fake fans in a bwrap sandbox (skipped without bwrap)
 	sh tests/fand.sh bin/pc-panel-fand
-	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/alerts tests/alerts.c monitor/data.c monitor/alerts.c $(LDFLAGS) -lm -ldl -pthread
+	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/alerts tests/alerts.c monitor/data.c monitor/power.c monitor/alerts.c $(LDFLAGS) -lm -ldl -pthread
 	bin/alerts
+	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/power-clean tests/power-clean.c monitor/power.c monitor/clean.c $(LDFLAGS) -lm
+	bin/power-clean
 	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -o bin/tray-icon tests/tray-icon.c tray/icon.c $(LDFLAGS) -lm
 	bin/tray-icon
 	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -Imonitor $(MONITOR_CFLAGS) -o bin/partial-redraw tests/partial-redraw.c \
-		monitor/data.c monitor/alerts.c monitor/gfx.c monitor/render.c $(LDFLAGS) -lm -ldl -pthread
+		monitor/data.c monitor/power.c monitor/alerts.c monitor/gfx.c monitor/render.c $(LDFLAGS) -lm -ldl -pthread
 	bin/partial-redraw
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --demo --width 1920 --height 1080 --screenshot bin/check-wide.ppm
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --gaming --width 960 --height 1044 --screenshot bin/check-narrow.ppm
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --demo --width 1080 --height 1920 --screenshot bin/check-portrait.ppm
 	# Live readings through the reader threads for 3 s, as the window gets them
 	env -u WAYLAND_DISPLAY timeout 60 bin/pc-panel-monitor --no-gpu --wait 3 --screenshot bin/check-live.ppm
-	rm -f bin/alerts bin/tray-icon bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm bin/check-portrait.ppm bin/check-live.ppm
+	rm -f bin/alerts bin/power-clean bin/tray-icon bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm bin/check-portrait.ppm bin/check-live.ppm
 
 clean:
-	rm -f bin/pc-panel-tray bin/pc-panel-monitor bin/pc-panel-fand bin/pc-panel-update-dialog bin/alerts bin/tray-icon bin/partial-redraw bin/check-*.ppm pc-panel-*.tar.gz
+	rm -f bin/pc-panel-tray bin/pc-panel-monitor bin/pc-panel-fand bin/pc-panel-update-dialog bin/alerts bin/power-clean bin/tray-icon bin/partial-redraw bin/check-*.ppm pc-panel-*.tar.gz

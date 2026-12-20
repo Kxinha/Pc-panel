@@ -13,6 +13,24 @@ left, at 0 % CPU.
 | Update | **Check for updates** in the tray menu asks, downloads, checks and installs it in one window |
 | Remove it | `curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/install.sh \| sh -s -- --uninstall` |
 
+### Updating an existing installation
+
+From 0.17.0 the tray checks both the [update channel](https://github.com/Kxinha/Pc-panel/tree/updates)
+and published releases. It offers the newer version and verifies the package against SHA256SUMS.
+A version bump on main builds and tests the packages before publishing them together on the
+updates branch. Only a separate version tag creates a GitHub Release.
+
+The tray through 0.16.0 only checks releases. To switch an existing installation to the
+update channel once, run the new updater directly and approve the update in its dialog.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Kxinha/Pc-panel/main/tray/pc-panel-update | sh -s -- --migrate
+```
+
+It checks the per-user install first, then the system package. For an AppImage, add the
+absolute path to your existing PC Panel AppImage after `--migrate`. Reopen PC Panel after
+migration. Preferences stay in place. Prebuilt packages are for x86_64.
+
 Other ways, from the [releases page](https://github.com/Kxinha/Pc-panel/releases)
 (also on [GitLab](https://gitlab.com/kxinha/pc-panel/-/releases)):
 
@@ -34,7 +52,7 @@ web page. Settings in `~/.config/pc-panel` are kept.
   a bar for every core, and a 10 minute chart of load and temperature
 - **Graphics card** (NVIDIA through NVML): load, temperature, clock, board power against its
   limit, fan, encoder, VRAM, PCIe link, and a 10 minute chart
-- **Power**: processor plus graphics card watts now, average, session energy and a chart
+- **Power** shows watts, a rolling average, energy and a chart. Click **Power** for individual meters.
 - **Network**: internet and router ping, loss, jitter, download and upload, with charts
 - **Memory and VRAM**: used, page cache, available, swap, and the program using the most VRAM
 - **Thermals and cooling**: processor, graphics card, NVMe, SSD, motherboard and DDR5
@@ -46,19 +64,38 @@ web page. Settings in `~/.config/pc-panel` are kept.
 - **Headset battery** (or another wireless device the kernel reports, such as a mouse or a
   controller) in the top bar, with an alert at 10 % and 5 %
 
-On a window narrower than 1280 px (half of a 1080p screen, for example) it shows only the main
-panels in two columns: processor, graphics card, power or the running game, network, memory,
-temperatures and the top programs. While a disk is saturated, the disks take the place of the
-program list.
+On short screens, scroll with the mouse wheel, arrows, Page Up/Down or Home/End.
+Below 1280 px the dashboard uses two columns, below 800 px one column and below 400 px a
+stacked numeric view. Power stays available while gaming. Hover over a chart for the time
+and values of the nearest recorded sample. Blank intervals have no readings.
 
-On a portrait screen (a 1080p monitor turned on its side, 1080x1920, or any window much taller than
-wide) every panel is shown, also storage and the system panel, in two columns, with the charts kept
-at a normal shape and the lists sized to what they hold.
+Click the interval in the top bar to cycle through 1, 2, 3 and 5 seconds between display
+updates. Sensor sampling and alert evaluation continue every second. The process list
+refreshes every 3 seconds. Alert changes can update the display sooner.
 
-Readings come every second, also when the machine is under full load (see Cost). The top
-processes are read every 3 seconds, a game is detected within 3 seconds.
+### Power sources
+
+The monitor reads accessible [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html),
+[power supply](https://docs.kernel.org/power/power_supply_class.html) and
+[powercap](https://docs.kernel.org/power/powercap/powercap.html) channels. The main reading
+prefers a platform meter (RAPL psys or an explicitly labeled system channel), then a
+discharging system battery. Battery power can also come from voltage times current.
+Otherwise the panel marks the available CPU and GPU readings as partial. A shared package
+is counted once. Separate voltage rails, subsystem meters and charging power are listed
+individually. A wall reading requires a suitable meter. The average, peak, energy and main
+trace restart when the source changes.
+
+**Clean** asks before resetting chart history, recent alert events, session traffic, ping
+statistics, temperature peaks and energy counters. It truncates only the panel's
+`monitor.log` and `monitor.log.admin` in the runtime directory and removes its
+`update-check` cache marker. Active conditions, preferences and fan settings stay in place.
+Demo mode never clears files.
 
 ## Alerts in the monitor
+
+Open Alerts even when all readings are normal to see the last 24 changes and recoveries
+in this session. Use the + and − buttons in Alerts or Power to set a power alarm in 25 W
+steps. Zero disables it. This alarm follows the main reading while the monitor is open.
 
 The alert with the highest severity appears first. Click the alert to see all active readings,
 the threshold each one reached and how long it has met that threshold. Focus shows how close
@@ -84,7 +121,10 @@ while a disk is saturated).
 
 | Key | Does |
 |---|---|
-| `1` `2` `3` | Layout: Monolith, Focus (bigger numbers), Zen |
+| `1` `2` `3` `4` | Monolith, Focus, Zen, Numbers |
+| `P` | Open or close power readings |
+| `R` | Cycle display refresh interval |
+| `C` | Open Clean confirmation |
 | `A` | Open or close alert details |
 | `T` / `Shift+T` | Next / previous theme (10 themes) |
 | `W` | Light or dark |
@@ -150,8 +190,7 @@ How it stays light and keeps up:
 
 ## Not in this version
 
-The 0.8.0 web dashboard had features the native window does not have yet: configurable alert
-thresholds and desktop notifications, the 24 h history, black box, game sessions, MangoHud FPS,
+The 0.8.0 web dashboard had features the native window does not have yet: custom thresholds for temperature and memory and desktop notifications, the 24 h history, black box, game sessions, MangoHud FPS,
 SSD wear from SMART, and the energy cost per day. The FPS card and the SSD
 health percentage show only in the demo mode (`pc-panel-monitor --demo` or `--gaming`).
 

@@ -37,13 +37,16 @@ fi
 
 SRC="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
 TMP=""
-if [ ! -f "$SRC/Makefile" ]; then
+if [ ! -f "$SRC/Makefile" ] || [ ! -f "$SRC/monitor/data.c" ]; then
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' EXIT
     TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
-    if [ -n "$TAG" ]; then
+    CHANNEL="https://raw.githubusercontent.com/$REPO/updates"
+    FEED=$(curl -fsSL "$CHANNEL/VERSION" 2>/dev/null | grep -Ex '[0-9]+[.][0-9]+[.][0-9]+' | head -1)
+    V=$(printf '%s\n' "${TAG#v}" "$FEED" | sort -V | tail -1)
+    if [ -n "$V" ]; then
         BASE="https://github.com/$REPO/releases/download/$TAG"
-        V="${TAG#v}"
+        if [ "$V" = "$FEED" ]; then BASE="$CHANNEL"; fi
         NAME="pc-panel-$V-$(uname -m).tar.gz"
         curl -fsSL -o "$TMP/$NAME" "$BASE/$NAME" 2>/dev/null || { NAME="pc-panel-$V.tar.gz"; curl -fsSL -o "$TMP/$NAME" "$BASE/$NAME"; }
         curl -fsSL -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS"
@@ -79,7 +82,7 @@ elif command -v cc >/dev/null && command -v pkg-config >/dev/null; then
     OUT_MON="$(mktemp)"
     if cc -O3 -DVERSION="\"$V\"" $(pkg-config --cflags freetype2 2>/dev/null || true) \
           -o "$OUT_MON" \
-          "$SRC/monitor/main.c" "$SRC/monitor/data.c" "$SRC/monitor/alerts.c" "$SRC/monitor/gfx.c" "$SRC/monitor/render.c" \
+          "$SRC/monitor/main.c" "$SRC/monitor/data.c" "$SRC/monitor/power.c" "$SRC/monitor/clean.c" "$SRC/monitor/alerts.c" "$SRC/monitor/gfx.c" "$SRC/monitor/render.c" \
           "$SRC/monitor/proto/xdg-shell-protocol.c" "$SRC/monitor/proto/xdg-decoration-protocol.c" \
           "$SRC/monitor/proto/xdg-toplevel-icon-protocol.c" \
           -lwayland-client -lxkbcommon -lm -ldl 2>/dev/null; then

@@ -3,6 +3,7 @@
 #include "data.h"
 
 #include <stdio.h>
+#include <string.h>
 
 /* Each kind contributes at most one row. Insert on severity, preserving a
    predictable order among equal levels. Only active alerts format strings. */
@@ -42,6 +43,8 @@ static int upper_alert(Telemetry *tm, AlertKind kind, const char *name, double r
 }
 
 void data_evaluate_alerts(Telemetry *tm) {
+    AlertItem previous[MAX_ALERTS] = {0};
+    for (int i = 0; i < tm->nalerts; ++i) previous[tm->alerts[i].kind] = tm->alerts[i];
     tm->nalerts = 0;
     double ram_pct = tm->ram_tot_kb > 0 ? 100 * tm->ram_used_kb / tm->ram_tot_kb : 0;
     double vram_pct = tm->vram_tot_mib > 0 ? 100 * tm->vram_mib / tm->vram_tot_mib : 0;
@@ -113,5 +116,19 @@ void data_evaluate_alerts(Telemetry *tm) {
     int stall = upper_alert(tm, ALERT_IO_STALL, "PC waiting on disk", tm->io_psi, "%", (int[]){0, 10, 25, 50}, 1);
     tm->nv_io = disk_nv > stall ? disk_nv : stall;
 
+    tm->nv_pot = upper_alert(tm, ALERT_POWER, "Power", tm->pot_tot, " W",
+                             (int[]){0, 0, tm->power_limit, 0}, 2);
+    for (int kind = 0; kind < MAX_ALERTS; ++kind) {
+        const AlertItem *current = NULL;
+        for (int i = 0; i < tm->nalerts; ++i)
+            if (tm->alerts[i].kind == kind) current = &tm->alerts[i];
+        int level = current ? current->nv : 0;
+        if (level == previous[kind].nv) continue;
+        if (tm->nevents < MAX_EVENTS) tm->nevents++;
+        memmove(tm->events + 1, tm->events, (tm->nevents - 1) * sizeof(AlertItem));
+        tm->events[0] = current ? *current : previous[kind];
+        tm->events[0].nv = level;
+        tm->events[0].since = tm->t;
+    }
     tm->worst_nv = tm->nalerts ? tm->alerts[0].nv : 0;
 }

@@ -1,7 +1,10 @@
-name: release
+name: PC Panel packages
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths: [Makefile]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -29,8 +32,10 @@ jobs:
           bin/pc-panel-tray --version
           bin/pc-panel-monitor --version
           [ -x bin/pc-panel-update-dialog ] || echo "::warning::no Qt 6, the update window is not in this build"
-          [ "$(bin/pc-panel-tray --version)" = "pc-panel-tray ${GITHUB_REF_NAME#v}" ]
-          [ "$(bin/pc-panel-monitor --version)" = "pc-panel-monitor ${GITHUB_REF_NAME#v}" ]
+          V=$(sed -n 's/^VERSION := //p' Makefile)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "v$V" = "$GITHUB_REF_NAME"; fi
+          test "$(bin/pc-panel-tray --version)" = "pc-panel-tray $V"
+          test "$(bin/pc-panel-monitor --version)" = "pc-panel-monitor $V"
       - name: Source tarball and x86_64 bundle
         run: |
           make dist
@@ -114,7 +119,31 @@ jobs:
         with:
           merge-multiple: true
           path: out
+      - name: Publish checked packages to the update channel
+        if: github.ref == 'refs/heads/main'
+        run: |
+          V=$(sed -n 's/^VERSION := //p' Makefile)
+          [[ "$V" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          parents=()
+          if git ls-remote --heads origin updates | grep -q refs/heads/updates; then
+            git fetch --depth=1 origin refs/heads/updates
+            old=$(git show FETCH_HEAD:VERSION)
+            if [ "$(printf '%s\n' "$old" "$V" | sort -V | tail -1)" = "$old" ]; then
+              echo "Channel already at $old"
+              exit 0
+            fi
+            parents=(-p FETCH_HEAD)
+          fi
+          echo "$V" > out/VERSION
+          (cd out && sha256sum pc-panel-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_INDEX_FILE="$RUNNER_TEMP/packages-index"
+          git --work-tree="$PWD/out" add -f -- .
+          commit=$(git commit-tree "$(git write-tree)" "${parents[@]}" -m "PC Panel $V from $GITHUB_SHA")
+          git push origin "$commit:refs/heads/updates"
       - name: Checksums and release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

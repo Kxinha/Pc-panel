@@ -99,7 +99,7 @@ static bool check_alert_navigation(void) {
                 return false;
             rs.alert_details = true;
             render_record(widths[i], 900, &tm, &rs, &record);
-            if (rs.nzones != 1 || rs.zones[0].action != ACT_TOGGLE_ALERTS) return false;
+            if (rs.nzones != 3 || rs.zones[2].action != ACT_TOGGLE_ALERTS) return false;
         }
     }
     RenderState rs = {.mode = MODE_ZEN};
@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
     tm.ncores = 16;
     for (int i = 0; i < MAX_HIST + 40; i++) wobble(&tm, i);
 
-    int sizes[][2] = {{1600, 900}, {1920, 1080}, {960, 1080}, {1080, 1920}};
+    int sizes[][2] = {{1600, 900}, {1920, 1080}, {960, 1080}, {1080, 1920}, {480, 480}, {320, 300}, {1366, 768}};
     int si = 0;
     int W = sizes[si][0], H = sizes[si][1];
     RenderState rs = {0};
@@ -134,12 +134,18 @@ int main(int argc, char **argv) {
         wobble(&tm, st);
         rs.alert_details = st % 27 < 4;
         if (rnd() < 0.04) rs.theme = (rs.theme + 1) % NUM_THEMES;
-        if (rnd() < 0.03) rs.mode = (DisplayMode)((rs.mode + 1) % 3);
+        if (rnd() < 0.03) rs.mode = (DisplayMode)((rs.mode + 1) % 4);
         if (rnd() < 0.05) rs.zen_reveal = !rs.zen_reveal;
         if (rnd() < 0.02) {
-            si = (si + 1) % 4; W = sizes[si][0]; H = sizes[si][1];
+            si = (si + 1) % 7; W = sizes[si][0]; H = sizes[si][1];
             valid[0] = valid[1] = false;
         }
+        rs.pointer = st % 7 != 0;
+        rs.mouse_x = 220 + st%90;
+        rs.mouse_y = st%2 ? 280 : 11;
+        rs.scroll = st%17 < 4 ? 352 : 0;
+        rs.power_details = st%49 == 0;
+        rs.clean_confirm = st%55 == 0;
         int k = rnd() < 0.7 ? st & 1 : (int)(rnd() * 2);
 
         render_record(W, H, &tm, &rs, &now);

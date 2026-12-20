@@ -28,6 +28,8 @@ while [ $# -gt 0 ]; do
 done
 echo "$url" >>"$FAKE_LOG"
 case $url in
+    https://raw.githubusercontent.com/*/updates/VERSION) printf '%s' "$FAKE_FEED" ;;
+    https://raw.githubusercontent.com/*/updates/*) cp "$FAKE_FIX/${url##*/}" "$out" ;;
     https://github.com/*/releases/latest) [ -z "$w" ] || printf 'https://github.com/x/y/releases/tag/v%s' "$FAKE_NEW" ;;
     https://github.com/*/releases/download/*) [ -f "$FAKE_FIX/${url##*/}" ] && cp "$FAKE_FIX/${url##*/}" "$out" || exit 22 ;;
     *) exit 22 ;;
@@ -55,7 +57,7 @@ run() {
     env -i PATH="$T/bin" HOME="$T/home" XDG_CACHE_HOME="$T/cache" XDG_RUNTIME_DIR="$T/run" LANG=C.UTF-8 \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$T/no-bus" QT_QPA_PLATFORM=offscreen \
         UPDATE_DIALOG_ANSWER="$3" UPDATE_DIALOG_SHOT="$T/shots/$1" PC_PANEL_DIALOG="${4:-$DIALOG}" \
-        FAKE_LOG="$T/curl.log" FAKE_NOTES="$T/notes" FAKE_FIX="$T/fix" FAKE_NEW="$2" FAKE_MARK="$T/mark" \
+        FAKE_LOG="$T/curl.log" FAKE_NOTES="$T/notes" FAKE_FIX="$T/fix" FAKE_FEED="${FEED:-}" FAKE_NEW="$2" FAKE_MARK="$T/mark" \
         sh "$SCRIPT" 0.15.0 "$T/home/.local/bin/pc-panel-tray" >/dev/null 2>&1
     rc=$?
     # the progress window lives on for a moment after the script ends
@@ -92,6 +94,20 @@ run plain 9.9.9 yes /nonexistent
 ok "$([ $rc = 10 ] && [ -f "$T/mark" ] && echo 0)" "no Qt window: installed through the notification (got $rc)"
 ok "$(grep -q 'Downloading 9.9.9' "$T/notes" && grep -q 'Version 9.9.9 is installed' "$T/notes" && echo 0)" \
     "no Qt window: download and installed notifications"
+
+mkdir -p "$T/home/.local/bin"
+printf '#!/bin/sh\necho pc-panel-tray 0.16.0\n' > "$T/home/.local/bin/pc-panel-tray"
+chmod +x "$T/home/.local/bin/pc-panel-tray"
+rm -f "$T/mark"
+env -i PATH="$T/bin" HOME="$T/home" XDG_CACHE_HOME="$T/cache" PC_PANEL_DIALOG=/nonexistent \
+    FAKE_LOG="$T/curl.log" FAKE_NOTES="$T/notes" FAKE_FIX="$T/fix" FAKE_NEW=0.16.0 FAKE_FEED=9.9.9 FAKE_MARK="$T/mark" \
+    sh "$SCRIPT" --migrate
+ok "$([ $? = 0 ] && [ -f "$T/mark" ] && echo 0)" "one-time migration from a release-only tray"
+
+FEED=9.9.9 run channel 0.16.0 yes /nonexistent
+ok "$([ $rc = 10 ] && [ -f "$T/mark" ] && grep -q '/updates/SHA256SUMS' "$T/curl.log" && echo 0)" "channel newer than release"
+FEED=10.0.0 run stale 0.16.0 yes /nonexistent
+ok "$([ $rc = 1 ] && [ ! -f "$T/mark" ] && echo 0)" "ignore a stale manifest for another version"
 
 [ -z "${PC_PANEL_TEST_SHOTS:-}" ] || { mkdir -p "$PC_PANEL_TEST_SHOTS" && cp "$T"/shots/*.png "$PC_PANEL_TEST_SHOTS"/ 2>/dev/null; }
 if [ $fails = 0 ]; then echo "updater: all passed"; else echo "updater: $fails failed"; exit 1; fi

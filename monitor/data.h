@@ -18,7 +18,7 @@
 
 typedef enum {
     ALERT_CPU_TEMP, ALERT_CPU_LOAD, ALERT_CPU_STALL, ALERT_GPU_TEMP, ALERT_VRAM, ALERT_RAM,
-    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, ALERT_DISK_BUSY, ALERT_IO_STALL, ALERT_RAM_STALL, MAX_ALERTS
+    ALERT_SWAP_FILE, ALERT_NETWORK, ALERT_BATTERY, ALERT_DISK_BUSY, ALERT_IO_STALL, ALERT_RAM_STALL, ALERT_POWER, MAX_ALERTS
 } AlertKind;
 
 typedef struct {
@@ -88,6 +88,21 @@ typedef struct {
     int nv;
     int kind;   /* AlertKind */
 } AlertItem;
+
+#define MAX_METERS 96
+#define MAX_EVENTS 24
+typedef struct {
+    char name[64];
+    double value;
+    char unit;
+} Meter;
+
+typedef struct {
+    int count;
+    Meter meters[MAX_METERS];
+    double watts;
+    char source[64];
+} PowerReadings;
 
 typedef struct {
     bool connected;
@@ -171,6 +186,8 @@ typedef struct {
     int nv_net;
 
     /* Power */
+    PowerReadings power;
+    int power_limit;
     bool has_power;
     double pot_cpu;
     double pot_gpu;
@@ -238,6 +255,8 @@ typedef struct {
     int daemon_mib;
 
     /* Alerts */
+    int nevents;
+    AlertItem events[MAX_EVENTS]; /* newest transitions first, since = event time */
     int nalerts;
     int worst_nv;
     AlertItem alerts[MAX_ALERTS];
@@ -257,6 +276,9 @@ void data_init(Telemetry *tm, bool enable_nvml);
 bool data_start(Telemetry *tm, bool enable_nvml, int notify_fd);
 bool data_snapshot(Telemetry *dst);
 void data_stop(void);
+void data_set_power_limit(int watts);
+void data_request_clean(void);
+bool clean_panel_files(void);
 void data_shutdown(void);
 void data_sample(Telemetry *tm);
 void data_evaluate_alerts(Telemetry *tm);

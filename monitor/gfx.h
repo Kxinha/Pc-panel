@@ -39,6 +39,8 @@ typedef struct {
     GfxRegions *rec;                          /* record mode: hash only, no pixels */
     const uint8_t *play;                      /* replay mode: which regions to draw */
     const GfxRegions *ref;                    /* replay mode: the record being replayed */
+    bool pointer;
+    double mouse_x, mouse_y;
     int cur, counter, depth;
     int stack[GFX_MAX_DEPTH];
 } Gfx;

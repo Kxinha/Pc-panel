@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "data.h"
+#include "power.h"
+#include <stdatomic.h>
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -334,6 +336,7 @@ static struct {
     struct { uint32_t ip; uint16_t seq; bool sent, got; struct timespec ts; double rtt; } ping[2];
 
     /* Power session stats */
+    PowerReader reader;
     double pot_ema;
     double pot_peak;
     double pot_wh;
@@ -356,6 +359,7 @@ static struct {
 /* What the background thread hands to the 1 s reader. Guarded by g_mx, as are the
    cached values in TempSrc (bg ones), FanSrc and DiskSrc space. */
 typedef struct {
+    PowerReadings power;
     bool valid;
     double t_mono;              /* when the background thread last finished a pass */
     double t_procs;             /* when the process list was last walked */
@@ -994,6 +998,7 @@ static void sample_cpu(Telemetry *tm, double dt) {
         if (p) tm->cpu_psi = strtod(p + 6, NULL);
     }
 
+    tm->cpu_w = NAN;
     /* CPU Package Watts */
     if (g_st.cpu_pwr_path[0]) {
         long long v = 0;
@@ -1005,8 +1010,7 @@ static void sample_cpu(Telemetry *tm, double dt) {
                 g_st.prev_rapl_uj = (unsigned long long)v;
                 g_st.has_rapl_prev = true;
             } else {
-                /* hwmon is normally µW, but Ryzen 7000/9000 desktop amdgpu PPT reports mW (< 400000) */
-                tm->cpu_w = (v > 0 && v < 400000) ? (v / 1000.0) : (v / 1e6);
+                tm->cpu_w = v / 1e6;
             }
         }
     }
@@ -1720,7 +1724,9 @@ static void bg_pass(Telemetry *bt, double now, bool force_procs) {
     pthread_mutex_unlock(&g_mx);
     g_st.fast = bt->game_active;
 
+    bt->gpu_w = NAN;
     sample_gpu(bt, now);
+    power_read(&g_st.reader, "/sys/class", now, &bt->power);
     bg_read_sensors(now);
     bg_read_space(now);
     sample_headset(bt, now);
@@ -1739,6 +1745,7 @@ static void bg_pass(Telemetry *bt, double now, bool force_procs) {
 
     pthread_mutex_lock(&g_mx);
     SlowPart *o = &g_slow;
+    o->power = bt->power;
     o->valid = true;
     o->t_mono = mono_sec();
     if (walked) o->t_procs = now;
@@ -1768,6 +1775,7 @@ static void apply_slow(Telemetry *tm, double now) {
     g_cpu_uso_shared = tm->cpu_uso;
     const SlowPart *o = &g_slow;
     if (o->valid) {
+        tm->power = o->power;
         tm->gpu_ok = o->gpu_ok;
         tm->gpu_uso = o->gpu_uso; tm->gpu_temp = o->gpu_temp; tm->gpu_w = o->gpu_w; tm->gpu_w_max = o->gpu_w_max;
         tm->vram_mib = o->vram_mib; tm->vram_tot_mib = o->vram_tot_mib;
@@ -1803,7 +1811,25 @@ static void apply_slow(Telemetry *tm, double now) {
 
 /* Only reads that the kernel answers from memory (/proc counters, fast sensors): this
    never sleeps on hardware, so it keeps its 1 s pace whatever the machine is doing. */
+static atomic_bool clean_requested;
+static atomic_int power_limit;
+void data_set_power_limit(int watts) { atomic_store(&power_limit, watts); }
+void data_request_clean(void) { atomic_store(&clean_requested, true); }
+
 static void fast_pass(Telemetry *tm) {
+    bool reset = atomic_exchange(&clean_requested, false);
+    tm->power_limit = atomic_load(&power_limit);
+    char previous_source[64];
+    strcpy(previous_source, tm->power.source);
+    if (reset) {
+        tm->nhist = tm->nevents = 0;
+        tm->net_today_rx = tm->net_today_tx = tm->net_loss = 0;
+        tm->net_jit = NAN;
+        g_st.has_net_prev = false;
+        g_st.ping_n = g_st.ping_idx = 0;
+        g_st.gpu_max_c = g_st.pot_peak = g_st.pot_wh = g_st.pot_ema = 0;
+        for (int i = 0; i < g_st.ntemps; ++i) g_st.temps[i].max_seen = 0;
+    }
     double now_mono = mono_sec();
     double dt = g_st.last_mono > 0 ? (now_mono - g_st.last_mono) : 0.0;
     g_st.last_mono = now_mono;
@@ -1820,20 +1846,30 @@ static void fast_pass(Telemetry *tm) {
     sample_disks(tm, dt);
     sample_net(tm, dt);
 
-    /* Power aggregation */
-    double cw = isnan(tm->cpu_w) ? 0.0 : tm->cpu_w;
-    double gw = isnan(tm->gpu_w) ? 0.0 : tm->gpu_w;
-    if (!isnan(tm->cpu_w) || !isnan(tm->gpu_w)) {
-        tm->has_power = true;
-        tm->pot_cpu = tm->cpu_w;
-        tm->pot_gpu = tm->gpu_w;
-        tm->pot_tot = cw + gw;
+    bool shared = tm->gpu_shared || (g_st.amd_pwr_path[0] &&
+        !strncmp(g_st.cpu_pwr_path, g_st.amd_pwr_path, strlen(g_st.amd_pwr_path) - strlen("input")));
+    if (tm->bg_age > 4) {
+        tm->power = (PowerReadings){.watts = NAN};
+        tm->gpu_w = NAN;
+    }
+    power_select(&tm->power, tm->cpu_w, tm->gpu_w, shared);
+    tm->pot_cpu = tm->cpu_w;
+    tm->pot_gpu = tm->gpu_w;
+    tm->pot_tot = tm->power.watts;
+    tm->has_power = isfinite(tm->pot_tot);
+    if (strcmp(previous_source, tm->power.source)) {
+        g_st.pot_peak = g_st.pot_ema = g_st.pot_wh = 0;
+        tm->pot_normal = tm->pot_peak24 = NAN;
+        tm->pot_today_wh = 0;
+        for (int i = 0; i < tm->nhist; ++i) tm->hist[i].tot_w = NAN;
+    }
+    if (tm->has_power) {
         /* time constant ~2 minutes whatever the sampling period */
         double a = dt > 0 && dt < 30.0 ? fmin(1.0, dt / 125.0) : 0.04;
         if (g_st.pot_ema <= 0) g_st.pot_ema = tm->pot_tot;
         else g_st.pot_ema = g_st.pot_ema * (1.0 - a) + tm->pot_tot * a;
         if (tm->pot_tot > g_st.pot_peak) g_st.pot_peak = tm->pot_tot;
-        if (dt > 0.1 && dt < 30.0) g_st.pot_wh += tm->pot_tot * dt / 3600.0;
+        if (!reset && !strcmp(previous_source, tm->power.source) && dt > 0.1 && dt < 30.0) g_st.pot_wh += tm->pot_tot * dt / 3600.0;
         tm->pot_normal = g_st.pot_ema;
         tm->pot_peak24 = g_st.pot_peak;
         tm->pot_today_wh = g_st.pot_wh;
@@ -2054,8 +2090,16 @@ void data_fill_demo(Telemetry *tm, bool gaming) {
 
     tm->has_power = true;
     tm->pot_cpu = tm->cpu_w; tm->pot_gpu = tm->gpu_w; tm->pot_tot = tm->cpu_w + tm->gpu_w;
-    tm->pot_normal = 104.0; tm->pot_idle = 68.0; tm->pot_game = 285.0;
-    tm->pot_peak24 = 316.0; tm->pot_today_wh = 1640.0;
+    strcpy(tm->power.source, "System power");
+    tm->pot_tot += 28;
+    tm->power.watts = tm->pot_tot;
+    tm->power.meters[0] = (Meter){"Board +12V", 12.08, 'V'};
+    tm->power.meters[1] = (Meter){"Board +5V", 5.01, 'V'};
+    tm->power.meters[2] = (Meter){"CPU Vcore", 1.14, 'V'};
+    tm->power.meters[3] = (Meter){"DRAM", 6.4, 'W'};
+    tm->power.count = 4;
+    tm->pot_normal = gaming ? 308.0 : 175.0; tm->pot_idle = 68.0; tm->pot_game = 285.0;
+    tm->pot_peak24 = gaming ? 360.0 : 220.0; tm->pot_today_wh = 1640.0;
 
     if (gaming) {
         tm->game_active = true;
@@ -2117,7 +2161,7 @@ void data_fill_demo(Telemetry *tm, bool gaming) {
         r->gpu_temp = (gaming ? 70 : 52) + cos(p * 11.0) * 5;
         r->cpu_w    = (gaming ? 95 : 50) + w1 * 18;
         r->gpu_w    = (gaming ? 185 : 108) + cos(p * 11.0) * 32;
-        r->tot_w    = r->cpu_w + r->gpu_w;
+        r->tot_w    = r->cpu_w + r->gpu_w + 28;
         r->ping_ms  = 11.5 + fabs(w2) * 3.5 + (i % 37 == 0 ? 14.0 : 0.0);
         r->gw_ms    = 0.4 + fabs(w1) * 0.25;
         r->rx_mbit  = fmax(0.4, 8.0 + sin(p * 17.0) * 7.5 + cos(p * 7.0) * 3.0);

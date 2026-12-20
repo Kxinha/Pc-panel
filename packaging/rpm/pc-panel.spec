@@ -2,7 +2,7 @@
 # Qt 6 is only for the update window, which falls back on notifications without it
 %global __requires_exclude ^libQt6
 Name:           pc-panel
-Version:        0.16.0
+Version:        0.17.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -52,6 +52,9 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Sun Dec 20 2026 PC Panel contributors - 0.17.0-1
+- Scrollable dashboard, numeric view, power sensors, alert history and update channel
+
 * Sat Dec 19 2026 PC Panel contributors - 0.16.0-1
 - Portrait screens (1080x1920): every panel shown in two columns, charts no longer stretched
 - Short layout buttons and the light/dark button in the top bar on windows 1000 px wide and up

@@ -83,6 +83,7 @@ typedef struct {
     bool configured;
     bool closed;
     bool dirty;
+    double clean_until;
     double ptr_x, ptr_y;
 
     int target_output;
@@ -268,7 +269,13 @@ static void load_config(App *app) {
             if (v >= 0 && v < NUM_THEMES) app->rs.theme = v;
         } else if (strncmp(line, "mode=", 5) == 0) {
             int v = atoi(line + 5);
-            if (v >= 0 && v < 3) app->rs.mode = (DisplayMode)v;
+            if (v >= 0 && v <= MODE_NUMBERS) app->rs.mode = (DisplayMode)v;
+        } else if (strncmp(line, "refresh=", 8) == 0) {
+            int v = atoi(line+8);
+            if (v==1 || v==2 || v==3 || v==5) app->rs.refresh = v;
+        } else if (strncmp(line, "power_limit=", 12) == 0) {
+            int v = atoi(line+12);
+            if (v>=0 && v<=3000) app->rs.power_limit = v;
         } else if (strncmp(line, "fullscreen=", 11) == 0) {
             app->start_fullscreen = atoi(line + 11) != 0;
         } else if (strncmp(line, "output=", 7) == 0 && line[7]) {
@@ -292,6 +299,7 @@ static void save_config(const App *app) {
     fprintf(f, "theme=%d\nmode=%d\nfullscreen=%d\noutput=%s\neco=%d\n",
             app->rs.theme, (int)app->rs.mode, app->rs.fullscreen ? 1 : 0,
             app->target_output_name, app->no_nvml ? 1 : 0);
+    fprintf(f,"refresh=%d\npower_limit=%d\n",app->rs.refresh,app->rs.power_limit);
     if (fclose(f) == 0) (void)rename(tmp, app->conf_path);
     else unlink(tmp);
 }
@@ -373,17 +381,53 @@ static struct wl_output *resolve_output(App *app) {
 }
 
 static void apply_action(App *app, ClickAction act) {
-    if (act == ACT_MODE_MONOLITH || act == ACT_MODE_FOCUS || act == ACT_MODE_ZEN)
-        app->rs.alert_details = false;
+    RenderState *rs = &app->rs;
+    if (rs->clean_confirm && act != ACT_CONFIRM_CLEAN && act != ACT_CANCEL) return;
+    if (act == ACT_MODE_MONOLITH || act == ACT_MODE_FOCUS || act == ACT_MODE_ZEN || act == ACT_MODE_NUMBERS) {
+        rs->alert_details = rs->power_details = rs->zen_reveal = false;
+        rs->scroll = 0;
+    }
+    app->dirty = true;
     switch (act) {
         case ACT_TOGGLE_ALERTS:
-            app->rs.alert_details = !app->rs.alert_details && app->tm.nalerts > 0;
-            app->rs.alert_page = 0;
-            app->dirty = true;
+            rs->power_details = false;
+            rs->alert_details = !rs->alert_details;
+            rs->scroll = 0;
             break;
-        case ACT_NEXT_ALERT_PAGE:
-            app->rs.alert_page++;
-            app->dirty = true;
+        case ACT_POWER:
+            rs->alert_details = false;
+            rs->power_details = !rs->power_details;
+            rs->scroll = 0;
+            break;
+        case ACT_MODE_NUMBERS:
+            rs->mode = MODE_NUMBERS;
+            save_config(app);
+            break;
+        case ACT_LIMIT_UP: case ACT_LIMIT_DOWN:
+            rs->power_limit = fmax(0, fmin(3000, rs->power_limit + (act == ACT_LIMIT_UP ? 25 : -25)));
+            data_set_power_limit(rs->power_limit);
+            if (app->demo_mode) {
+                app->tm.power_limit = rs->power_limit;
+                data_evaluate_alerts(&app->tm);
+            }
+            save_config(app);
+            break;
+        case ACT_REFRESH:
+            rs->refresh = rs->refresh == 1 ? 2 : rs->refresh == 2 ? 3 : rs->refresh == 3 ? 5 : 1;
+            save_config(app);
+            break;
+        case ACT_CLEAN: rs->clean_confirm = true; break;
+        case ACT_CANCEL: rs->clean_confirm = false; break;
+        case ACT_CONFIRM_CLEAN:
+            if (!rs->clean_confirm) break;
+            rs->clean_confirm = false;
+            rs->clean_result = app->demo_mode || clean_panel_files() ? 1 : -1;
+            app->clean_until = mono_ms()+3500;
+            if (!app->demo_mode) data_request_clean();
+            app->tm.nhist = app->tm.nevents = 0;
+            app->tm.net_today_rx = app->tm.net_today_tx = app->tm.pot_today_wh = 0;
+            app->tm.pot_peak24 = app->tm.pot_normal = app->tm.pot_tot;
+            for (int i=0; i<app->tm.ntemps; ++i) app->tm.temps[i].max24 = app->tm.temps[i].c;
             break;
         case ACT_MODE_MONOLITH: app->rs.mode = MODE_MONOLITH; app->rs.zen_reveal = false; app->dirty = true; save_config(app); break;
         case ACT_MODE_FOCUS:    app->rs.mode = MODE_FOCUS;    app->rs.zen_reveal = false; app->dirty = true; save_config(app); break;
@@ -440,6 +484,14 @@ static void apply_action(App *app, ClickAction act) {
 
 /* ---------------- Wayland Input & Shell Callbacks ---------------- */
 
+static void scroll_by(App *app, int delta) {
+    int next = fmax(0, fmin(app->rs.max_scroll,app->rs.scroll+delta));
+    if (app->rs.scroll != next && !app->rs.clean_confirm) {
+        app->rs.scroll = next;
+        app->dirty = true;
+    }
+}
+
 static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t sz) {
     (void)k;
     App *app = d;
@@ -471,6 +523,16 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t tm, u
         case XKB_KEY_1: apply_action(app, ACT_MODE_MONOLITH); break;
         case XKB_KEY_2: apply_action(app, ACT_MODE_FOCUS); break;
         case XKB_KEY_3: apply_action(app, ACT_MODE_ZEN); break;
+        case XKB_KEY_4: apply_action(app, ACT_MODE_NUMBERS); break;
+        case XKB_KEY_r: case XKB_KEY_R: apply_action(app, ACT_REFRESH); break;
+        case XKB_KEY_p: case XKB_KEY_P: apply_action(app, ACT_POWER); break;
+        case XKB_KEY_c: case XKB_KEY_C: apply_action(app, ACT_CLEAN); break;
+        case XKB_KEY_Down: scroll_by(app,48); break;
+        case XKB_KEY_Up: scroll_by(app,-48); break;
+        case XKB_KEY_Page_Down: scroll_by(app,app->height-110); break;
+        case XKB_KEY_Page_Up: scroll_by(app,110-app->height); break;
+        case XKB_KEY_Home: scroll_by(app,-app->rs.scroll); break;
+        case XKB_KEY_End: scroll_by(app,app->rs.max_scroll); break;
         case XKB_KEY_t: apply_action(app, ACT_NEXT_THEME); break;
         case XKB_KEY_T: apply_action(app, ACT_PREV_THEME); break;
         case XKB_KEY_w: case XKB_KEY_W: apply_action(app, ACT_TOGGLE_WHITE); break;
@@ -478,7 +540,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t tm, u
         case XKB_KEY_f: case XKB_KEY_F: case XKB_KEY_F11: apply_action(app, ACT_TOGGLE_FS); break;
         case XKB_KEY_a: case XKB_KEY_A: apply_action(app, ACT_TOGGLE_ALERTS); break;
         case XKB_KEY_Escape:
-            if (app->rs.alert_details) apply_action(app, ACT_TOGGLE_ALERTS);
+            if (app->rs.clean_confirm) apply_action(app, ACT_CANCEL);
+            else if (app->rs.power_details) apply_action(app, ACT_POWER);
+            else if (app->rs.alert_details) apply_action(app, ACT_TOGGLE_ALERTS);
             else if (app->rs.fullscreen) apply_action(app, ACT_TOGGLE_FS);
             else app->closed = true;
             break;
@@ -493,9 +557,13 @@ static const struct wl_keyboard_listener kbd_listener = {
     .key = kbd_key, .modifiers = kbd_modifiers, .repeat_info = kbd_repeat
 };
 
-static void update_zen_hover(App *app, bool inside) {
+static void update_hover(App *app, bool inside) {
+    app->rs.pointer = inside;
+    app->rs.mouse_x = floor(app->ptr_x);
+    app->rs.mouse_y = floor(app->ptr_y);
+    app->dirty = true;
     if (app->rs.mode != MODE_ZEN) return;
-    bool want = inside && (app->ptr_y < 42.0);
+    bool want = inside && (app->ptr_y < (app->width < 380 ? 98 : app->width < 800 ? 68 : 42));
     if (want != app->rs.zen_reveal) {
         app->rs.zen_reveal = want;
         app->dirty = true;
@@ -507,18 +575,18 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surfa
     App *app = d;
     app->ptr_x = wl_fixed_to_double(x);
     app->ptr_y = wl_fixed_to_double(y);
-    update_zen_hover(app, true);
+    update_hover(app, true);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
     (void)p;(void)s;(void)sf;
-    update_zen_hover((App *)d, false);
+    update_hover((App *)d, false);
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
     App *app = d;
     app->ptr_x = wl_fixed_to_double(x);
     app->ptr_y = wl_fixed_to_double(y);
-    update_zen_hover(app, true);
+    update_hover(app, true);
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t st) {
     (void)p; (void)s; (void)t;
@@ -534,7 +602,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     ClickAction act = render_hit_test(&app->rs, app->ptr_x, app->ptr_y);
     if (act != ACT_NONE) apply_action(app, act);
 }
-static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d;(void)p;(void)t;(void)a;(void)v; }
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
+    (void)p; (void)t;
+    if (a == WL_POINTER_AXIS_VERTICAL_SCROLL) scroll_by(d,(int)round(wl_fixed_to_double(v)*4));
+}
 static void ptr_frame(void *d, struct wl_pointer *p) { (void)d;(void)p; }
 static void ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d;(void)p;(void)s; }
 static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d;(void)p;(void)t;(void)a; }
@@ -698,8 +769,10 @@ int main(int argc, char **argv) {
     const char *shot_path = NULL;
     bool toggle_mode = false;
     double shot_wait = 0;   /* --screenshot after the reader threads ran this many seconds */
+    app.rs.refresh = 1;
     config_paths(&app);
     load_config(&app);
+    data_set_power_limit(app.rs.power_limit);
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {
@@ -720,7 +793,7 @@ int main(int argc, char **argv) {
             }
         }
         else if (strcmp(argv[i], "--theme") == 0 && i + 1 < argc) app.rs.theme = atoi(argv[++i]) % NUM_THEMES;
-        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) app.rs.mode = (DisplayMode)(atoi(argv[++i]) % 3);
+        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) app.rs.mode = (DisplayMode)((unsigned)atoi(argv[++i]) % 4);
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) app.width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) app.height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--demo") == 0) app.demo_mode = true;
@@ -730,7 +803,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("pc-panel-monitor %s (100%% Pure C Wayland wl_shm, 0 GPU, 0 Python, 0 Cairo/Pango)\n"
                    "Usage: pc-panel-monitor [--fullscreen|-f] [--windowed|-w] [--output NAME|N]\n"
-                   "                        [--theme 0..9] [--mode 0..2] [--no-gpu|--eco] [--toggle]\n"
+                   "                        [--theme 0..9] [--mode 0..3] [--no-gpu|--eco] [--toggle]\n"
                    "                        [--demo] [--gaming] [--screenshot FILE.ppm [--wait SEC]] [--version]\n"
                    "Keys:  1=Monolith  2=Focus  3=Zen  A=Alerts  T=Theme  M=Next Monitor  F/F11=Fullscreen  Q/Esc=Quit\n",
                    VERSION);
@@ -912,11 +985,18 @@ int main(int argc, char **argv) {
             uint64_t exp = 0;
             (void)!read(efd, &exp, sizeof(exp));
             ticks++;
+            if (app.rs.clean_result && mono_ms() >= app.clean_until) {
+                app.rs.clean_result = 0;
+                app.dirty = true;
+            }
+            bool refresh = ticks % app.rs.refresh == 0;
             if (app.demo_mode) {
+                if (!refresh) continue;
                 app.tm.t = (double)time(NULL);
                 app.dirty = true;
-            } else if (data_snapshot(&app.tm)) {
-                if (!app.tm.nalerts) app.rs.alert_details = false;
+            } else {
+                int before = app.tm.worst_nv, n = app.tm.nalerts;
+                if (!data_snapshot(&app.tm)) continue;
                 /* Own footprint and draw time change every frame; show them once a minute
                    so those two numbers alone never force a redraw */
                 if (ticks == 1 || mono_ms() - t_self >= 60000.0) {
@@ -928,7 +1008,8 @@ int main(int argc, char **argv) {
                 app.tm.self_mib = self_mib;
                 app.tm.draw_ms = draw_ms;
                 app.tm.passo = DATA_PERIOD_S;
-                app.dirty = true;
+                if (refresh || before != app.tm.worst_nv || n != app.tm.nalerts ||
+                    app.rs.clean_result || app.rs.alert_details) app.dirty = true;
                 publish_alerts(&app, mono_ms());
             }
         }

@@ -138,5 +138,14 @@ int main(void) {
     tm.cpu_psi = 0;
     sample(&tm, 163);
     assert(tm.nalerts == 0 && tm.nv_ram == 0 && tm.nv_cpu == 0);
+    tm.power_limit = 100;
+    tm.pot_tot = 101;
+    sample(&tm, 164);
+    assert(tm.nv_pot == 2 && tm.events[0].kind == ALERT_POWER);
+    sample(&tm, 165);
+    assert(tm.events[0].since == 164);
+    tm.pot_tot = 95;
+    sample(&tm, 166);
+    assert(!tm.nalerts && tm.events[0].nv == 0 && tm.events[0].since == 166);
     puts("Alert ordering, limits, elapsed times and recovery passed");
 }
