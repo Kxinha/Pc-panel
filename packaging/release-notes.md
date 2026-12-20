@@ -1,3 +1,17 @@
+## 0.16.0: full panel on a portrait screen
+
+- **Portrait screens.** On a 1080p monitor turned on its side (1080x1920), in a window or full
+  screen, the panel used to show the narrow layout: huge stretched charts, no storage, no system
+  panel and empty space at the bottom. Now every panel is there: processor, graphics card, the
+  running game, power, network, memory, temperatures and fans, storage, all 8 top programs and the
+  system panel, with the charts at a normal shape and the lists sized to what they hold.
+- **Top bar on narrower windows.** From 1000 px wide the light/dark button is back, and short
+  layout buttons (1 MON, 2 FOC, 3 ZEN) show whenever they fit.
+- **Memory line** shows swap and pressure whenever there is room for them.
+- **Fans menu** keeps one choice per fan (30 % and 50 % could both look selected in Plasma).
+- **Check for updates** opens one Qt window that asks, shows the download and install, and ends
+  with done or the error.
+
 ## 0.15.0: fan control is back, and Fedora shows text again
 
 - **Fan control, desktop and notebook.** The tray menu has **Fans**: automatic, three curves, fixed

@@ -2,7 +2,7 @@
 # Qt 6 is only for the update window, which falls back on notifications without it
 %global __requires_exclude ^libQt6
 Name:           pc-panel
-Version:        0.15.0
+Version:        0.16.0
 Release:        1
 Summary:        Native 2D Wayland hardware monitor for Linux (pure C, zero browser), with tray icon
 License:        MIT
@@ -52,6 +52,11 @@ make DESTDIR=%{buildroot} PREFIX=%{_prefix} install
 %{_datadir}/icons/hicolor/scalable/apps/pc-panel*.svg
 
 %changelog
+* Sat Dec 19 2026 PC Panel contributors - 0.16.0-1
+- Portrait screens (1080x1920): every panel shown in two columns, charts no longer stretched
+- Short layout buttons and the light/dark button in the top bar on windows 1000 px wide and up
+- Memory line shows swap and pressure whenever they fit
+- Fans menu keeps one choice per fan; Check for updates opens one Qt window
 * Thu Dec 10 2026 PC Panel contributors - 0.15.0-1
 - Fan control again: board, notebook and NVIDIA fans from the tray menu (automatic, three
   curves, fixed, maximum), run by a small root service that gives every fan back when stopped

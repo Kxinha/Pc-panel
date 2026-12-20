@@ -656,7 +656,7 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
     text_r(g, F_MICRO_MONO, p->ink2, 1.0, rx + 21, 13, 104, 0, tbuf);
     add_zone(rs, rx, 5, 128, 26, ACT_NEXT_THEME);
 
-    if (!narrow) {
+    if (!narrow || W >= 1000) {
         /* Quick 1-click Pure White / Dark toggle */
         rx -= 76;
         gfx_round_rect(g, rx, 7, 68, 22, 4, p->well, 0.9);
@@ -683,7 +683,27 @@ static void draw_top_rail(Gfx *g, const Palette *p, const Telemetry *tm, RenderS
         gfx_text(g, F_MICRO_MONO, p->ink2, 0.95, sx + 18, 13, fmin(160, sw - 20), 0, narrow ? "OK" : "ALL NOMINAL");
     }
 
-    if (narrow) return;
+    if (narrow) {
+        /* Short layout buttons when there is room for them (a portrait 1080p screen) */
+        const char *sm[3] = {"1 MON", "2 FOC", "3 ZEN"};
+        const ClickAction sa[3] = {ACT_MODE_MONOLITH, ACT_MODE_FOCUS, ACT_MODE_ZEN};
+        double left_end = sx + (tm->nalerts > 0 ? fmin(320, sw) : 40) + 16;
+        double bw = 52, tot = bw * 3 + 8;
+        double mx = fmax(left_end, (left_end + rx - 8 - tot) * 0.5);
+        if (mx + tot <= rx - 8) {
+            for (int i = 0; i < 3; i++) {
+                bool active = (rs->mode == (DisplayMode)i);
+                if (active) {
+                    gfx_round_rect(g, mx, 6, bw, H - 12, 4, p->well, 1.0);
+                    gfx_rect(g, mx + 6, H - 7, bw - 12, 2, p->cpu, 0.9);
+                }
+                text_r(g, F_MICRO_MONO, active ? p->ink : p->muted, 1.0, mx, 12, bw, 1, sm[i]);
+                add_zone(rs, mx, 4, bw, H - 8, sa[i]);
+                mx += bw + 4;
+            }
+        }
+        return;
+    }
 
     /* Layout buttons in the middle, only when they clear the status line and the right side */
     const char *modes[3] = {"1  MONOLITH", "2  FOCO", "3  ZEN"};
@@ -1105,11 +1125,17 @@ static void draw_memory_ribbon(Gfx *g, const Palette *p, const Telemetry *tm,
     char rmain[64], rdet[128];
     snprintf(rmain, sizeof(rmain), "%.1f / %.1f GiB  (%.0f%%)", used_g, tot_g, used_f * 100.0);
     text_r(g, F_MONO_B, nv_color(p, tm->nv_ram, p->ink), 1.0, rx + 82, ry + 2, 240, 0, rmain);
-    if (w < 1280)
-        snprintf(rdet, sizeof(rdet), "CACHE %.1fG · AVAIL %.1fG", cache_g, free_g);
-    else
-        snprintf(rdet, sizeof(rdet), "CACHE %.1fG  ·  AVAIL %.1fG  ·  SWAP %.0fM  ·  PSI %.1f%%",
+    /* Longest detail line that fits the room left of the bar title */
+    snprintf(rdet, sizeof(rdet), "CACHE %.1fG  ·  AVAIL %.1fG  ·  SWAP %.0fM  ·  PSI %.1f%%",
+             cache_g, free_g, tm->ram_swap_kb / 1024.0, tm->ram_psi);
+    if (gfx_text_width(F_MICRO_MONO, rdet) > ram_w - 320)
+        snprintf(rdet, sizeof(rdet), "CACHE %.1fG · AVAIL %.1fG · SWAP %.0fM · PSI %.1f%%",
                  cache_g, free_g, tm->ram_swap_kb / 1024.0, tm->ram_psi);
+    if (gfx_text_width(F_MICRO_MONO, rdet) > ram_w - 320)
+        snprintf(rdet, sizeof(rdet), "CACHE %.1fG · AVAIL %.1fG · SWAP %.0fM",
+                 cache_g, free_g, tm->ram_swap_kb / 1024.0);
+    if (gfx_text_width(F_MICRO_MONO, rdet) > ram_w - 320)
+        snprintf(rdet, sizeof(rdet), "CACHE %.1fG · AVAIL %.1fG", cache_g, free_g);
     text_r(g, F_MICRO_MONO, p->muted, 0.95, rx + 320, ry + 4, ram_w - 320, 2, rdet);
 
     double by = y + 36, bh = 12.0;
@@ -1480,6 +1506,56 @@ void render_frame(Gfx *g, const Telemetry *tm, RenderState *rs) {
 
     double y0 = top_h;
     double body_h = H - y0 - (zen_alert ? 30 : 0);
+
+    /* Portrait screen (for example a 1080p monitor turned on its side, 1080x1920): every bay
+       of the wide layout stacked in two columns, so nothing is hidden and the charts keep a
+       normal shape instead of being stretched to the full height. */
+    if (W >= 760 && H >= 1100 && H > W * 1.25) {
+        bool focus = rs->mode == MODE_FOCUS;
+        double cw = floor(W * 0.5), cw2 = W - cw;
+        double mem_h = 74.0;
+        double game_h = tm->game_active ? floor(body_h * 0.13) : 0.0;
+        /* The lower rows get what their lists need (temperatures and fans, disks, up to 8
+           programs, the system table), the charts on top get the rest */
+        int trows = tm->ntemps + tm->nfans;
+        double need_t = 48 + trows * 30.0 + (tm->nfans > 0 ? 14 : 0);
+        double need_d = 48 + tm->ndisks * 76.0;
+        double r3 = floor(fmin(fmax(fmax(need_t, need_d), 220.0), body_h * 0.30));
+        double r4 = floor(fmin(430.0, body_h * 0.24));
+        double top = body_h - game_h - mem_h - r3 - r4;
+        double r1 = floor(top * 0.62), r2 = top - r1;
+        double y = y0;
+        if (game_h > 0) {
+            { if (gfx_region_begin(g)) draw_game_bay(g, p, tm, 0, y, W, game_h, true); gfx_region_end(g); }
+            y += game_h;
+            gfx_hline(g, 0, W, y, p->line, 1.0);
+        }
+        { if (gfx_region_begin(g)) draw_cpu_bay(g, p, tm, 0, y, cw, r1, focus); gfx_region_end(g); }
+        gfx_vline(g, cw, y, y + r1, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_gpu_bay(g, p, tm, cw, y, cw2, r1, focus); gfx_region_end(g); }
+        y += r1;
+        gfx_hline(g, 0, W, y, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_power_bay(g, p, tm, 0, y, cw, r2); gfx_region_end(g); }
+        gfx_vline(g, cw, y, y + r2, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_net_bay(g, p, tm, cw, y, cw2, r2); gfx_region_end(g); }
+        y += r2;
+        gfx_hline(g, 0, W, y, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_memory_ribbon(g, p, tm, 0, y, W, mem_h); gfx_region_end(g); }
+        y += mem_h;
+        gfx_hline(g, 0, W, y, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_thermals_bay(g, p, tm, 0, y, cw, r3); gfx_region_end(g); }
+        gfx_vline(g, cw, y, y + r3, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_disks_bay(g, p, tm, cw, y, cw2, r3); gfx_region_end(g); }
+        y += r3;
+        gfx_hline(g, 0, W, y, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_progs_bay(g, p, tm, 0, y, cw, r4); gfx_region_end(g); }
+        gfx_vline(g, cw, y, y + r4, p->line, 1.0);
+        { if (gfx_region_begin(g)) draw_system_bay(g, p, tm, cw, y, cw2, r4, rs); gfx_region_end(g); }
+        if (rs->mode == MODE_ZEN && rs->zen_reveal) {
+            { if (gfx_region_begin(g)) draw_top_rail(g, p, tm, rs, W, 36.0); gfx_region_end(g); }
+        }
+        return;
+    }
 
     /* Narrow window (for example half of a 1080p screen): two columns with only what matters,
        processor and graphics card, power (or the game) and network, memory, temperatures and

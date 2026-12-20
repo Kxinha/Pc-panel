@@ -51,6 +51,10 @@ panels in two columns: processor, graphics card, power or the running game, netw
 temperatures and the top programs. While a disk is saturated, the disks take the place of the
 program list.
 
+On a portrait screen (a 1080p monitor turned on its side, 1080x1920, or any window much taller than
+wide) every panel is shown, also storage and the system panel, in two columns, with the charts kept
+at a normal shape and the lists sized to what they hold.
+
 Readings come every second, also when the machine is under full load (see Cost). The top
 processes are read every 3 seconds, a game is detected within 3 seconds.
 

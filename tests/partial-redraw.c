@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
     tm.ncores = 16;
     for (int i = 0; i < MAX_HIST + 40; i++) wobble(&tm, i);
 
-    int sizes[][2] = {{1600, 900}, {1920, 1080}, {960, 1080}};
+    int sizes[][2] = {{1600, 900}, {1920, 1080}, {960, 1080}, {1080, 1920}};
     int si = 0;
     int W = sizes[si][0], H = sizes[si][1];
     RenderState rs = {0};
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
         if (rnd() < 0.03) rs.mode = (DisplayMode)((rs.mode + 1) % 3);
         if (rnd() < 0.05) rs.zen_reveal = !rs.zen_reveal;
         if (rnd() < 0.02) {
-            si = (si + 1) % 3; W = sizes[si][0]; H = sizes[si][1];
+            si = (si + 1) % 4; W = sizes[si][0]; H = sizes[si][1];
             valid[0] = valid[1] = false;
         }
         int k = rnd() < 0.7 ? st & 1 : (int)(rnd() * 2);

@@ -4,7 +4,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O3 -pipe
 CXXFLAGS ?= -O2 -pipe
-VERSION := 0.15.0
+VERSION := 0.16.0
 ARCH := $(shell uname -m)
 
 MONITOR_SRCS := monitor/main.c monitor/data.c monitor/alerts.c monitor/gfx.c monitor/render.c \
@@ -97,9 +97,10 @@ check: bin/pc-panel-monitor bin/pc-panel-tray bin/pc-panel-fand $(DIALOG)
 	bin/partial-redraw
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --demo --width 1920 --height 1080 --screenshot bin/check-wide.ppm
 	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --gaming --width 960 --height 1044 --screenshot bin/check-narrow.ppm
+	env -u WAYLAND_DISPLAY bin/pc-panel-monitor --demo --width 1080 --height 1920 --screenshot bin/check-portrait.ppm
 	# Live readings through the reader threads for 3 s, as the window gets them
 	env -u WAYLAND_DISPLAY timeout 60 bin/pc-panel-monitor --no-gpu --wait 3 --screenshot bin/check-live.ppm
-	rm -f bin/alerts bin/tray-icon bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm bin/check-live.ppm
+	rm -f bin/alerts bin/tray-icon bin/partial-redraw bin/check-wide.ppm bin/check-narrow.ppm bin/check-portrait.ppm bin/check-live.ppm
 
 clean:
 	rm -f bin/pc-panel-tray bin/pc-panel-monitor bin/pc-panel-fand bin/pc-panel-update-dialog bin/alerts bin/tray-icon bin/partial-redraw bin/check-*.ppm pc-panel-*.tar.gz
